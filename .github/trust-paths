@@ -1,0 +1,5 @@
+# makiba always asks the person about a design that changes a path listed here.
+# One path on each line; a folder ends with /
+.github/
+.claude/
+.mcp.json
