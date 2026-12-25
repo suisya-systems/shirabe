@@ -1,0 +1,122 @@
+//! shirabe takes one question at a time and says what became of it. The design
+//! is in `docs/design.md`.
+
+mod amount;
+mod args;
+mod commands;
+mod folder;
+mod job;
+mod lookup;
+mod service;
+mod settings;
+
+use std::env;
+use std::ffi::c_int;
+#[cfg(target_os = "linux")]
+use std::ffi::c_ulong;
+use std::io;
+use std::process::{ExitCode, abort};
+use std::sync::Arc;
+
+pub use amount::Amount;
+pub use job::Reason;
+pub use lookup::{LookUp, NoLookUp, Stop};
+pub use service::Pace;
+
+use args::Command;
+use commands::Stopped;
+use folder::Trouble;
+use service::End;
+
+const FAILED: u8 = 1;
+const MALFORMED: u8 = 2;
+/// The service files tell systemd and launchd not to start it again after this.
+const MEND_FIRST: u8 = 78;
+
+/// The whole program, but for its look-up.
+pub fn main(look_up: impl LookUp, pace: impl FnOnce() -> Pace) -> ExitCode {
+    // Before anything is read: a dump of the memory would keep a text of a job
+    // outside the folder, where `forget` cannot reach it.
+    if let Err(error) = forbid_dumps() {
+        eprintln!("shirabe: memory dumps cannot be forbidden: {error}");
+        return ExitCode::from(FAILED);
+    }
+    let stopped = match args::parse(env::args_os().skip(1)) {
+        Ok(Command::Serve) => return serve(look_up, pace()),
+        Ok(command) => commands::run(command).and_then(|line| commands::print(&line)),
+        Err(malformed) => Err(Stopped::Malformed(malformed)),
+    };
+    match stopped {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Stopped::Failed(why)) => {
+            eprintln!("shirabe: {why}");
+            ExitCode::from(FAILED)
+        }
+        Err(Stopped::Malformed(why)) => {
+            eprintln!("shirabe: {why}\n{}", args::USAGE);
+            ExitCode::from(MALFORMED)
+        }
+    }
+}
+
+fn serve(look_up: impl LookUp, pace: Pace) -> ExitCode {
+    let end = match folder::home() {
+        Ok(home) => service::serve(&home, Arc::new(look_up), pace),
+        Err(trouble) => End::Trouble(trouble),
+    };
+    match end {
+        End::Taken => {
+            eprintln!("shirabe: another service runs in this folder");
+            ExitCode::from(FAILED)
+        }
+        End::Trouble(Trouble::Mend(why)) => {
+            eprintln!("shirabe: {why}");
+            ExitCode::from(MEND_FIRST)
+        }
+        End::Trouble(Trouble::Failed(why)) => {
+            eprintln!("shirabe: {why}");
+            // By a signal: launchd starts a program again after a crash alone.
+            abort()
+        }
+    }
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("the C declarations below are those of 64-bit systems");
+
+#[repr(C)]
+struct ResourceLimit {
+    current: u64,
+    most: u64,
+}
+
+const RLIMIT_CORE: c_int = 4;
+#[cfg(target_os = "linux")]
+const PR_SET_DUMPABLE: c_int = 4;
+
+unsafe extern "C" {
+    fn setrlimit(resource: c_int, limit: *const ResourceLimit) -> c_int;
+    #[cfg(target_os = "linux")]
+    fn prctl(option: c_int, ...) -> c_int;
+}
+
+fn forbid_dumps() -> io::Result<()> {
+    let none = ResourceLimit {
+        current: 0,
+        most: 0,
+    };
+    // SAFETY: `none` has the C layout of `struct rlimit` and outlives the call.
+    if unsafe { setrlimit(RLIMIT_CORE, &none) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The size above does not bind a dump that is piped to a program.
+    #[cfg(target_os = "linux")]
+    {
+        let (no, unused): (c_ulong, c_ulong) = (0, 0);
+        // SAFETY: this option takes one number and touches no memory of ours.
+        if unsafe { prctl(PR_SET_DUMPABLE, no, unused, unused, unused) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}

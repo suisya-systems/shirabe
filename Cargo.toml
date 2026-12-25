@@ -6,3 +6,15 @@ rust-version = "1.89"
 description = "Looks into one question and returns one page with its sources"
 license = "MIT"
 publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "1.1", default-features = false, features = ["parse", "std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+# launchd starts the service again after a crash alone, and a panic is one.
+panic = "abort"
