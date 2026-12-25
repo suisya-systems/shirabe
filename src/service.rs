@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::amount::Amount;
-use crate::folder::{Folder, Record, Trouble, settings_path};
+use crate::folder::{Folder, Locked, Record, Trouble, settings_path};
 use crate::job::{Job, Limits, Reason, State};
 use crate::lookup::{LookUp, Stop};
 use crate::settings;
@@ -62,20 +62,15 @@ fn run(home: &Path, look_up: Arc<dyn LookUp>, pace: Pace) -> Result<Never, End> 
     let Some(_serving) = folder.serving()? else {
         return Err(End::Taken);
     };
-    let mut unread = start(&folder, home)?;
+    start(&folder, home)?;
     eprintln!("shirabe: serving");
 
     let mut work: Option<Work> = None;
     let mut last_pulse = Instant::now();
     loop {
-        revisit(&folder, &mut unread, work.as_ref())?;
         match &mut work {
             Some(at_work) => {
                 if at_work.go_on(&folder, pace)? {
-                    // Its last numbers are missing if its file was damaged.
-                    if folder.job(&at_work.key).is_err() {
-                        unread.push(at_work.key.clone());
-                    }
                     work = None;
                 }
             }
@@ -87,17 +82,28 @@ fn run(home: &Path, look_up: Arc<dyn LookUp>, pace: Pace) -> Result<Never, End> 
             }
         }
         if last_pulse.elapsed() >= pace.pulse {
-            folder.lock()?.write_alive()?;
+            pulse(&folder, work.as_ref())?;
             last_pulse = Instant::now();
         }
     }
 }
 
+/// A sign of life says that all is well, so everything is looked at first, as
+/// at the start: a file may have been lost, damaged or mended since.
+fn pulse(folder: &Folder, work: Option<&Work>) -> Result<(), Trouble> {
+    let lock = folder.lock()?;
+    let record = folder.record()?;
+    let at_work = work.map(|work| work.key.as_str());
+    if look_through(folder, &lock, &record, at_work)?.has_stray {
+        return Err(stray());
+    }
+    lock.write_alive()
+}
+
 /// Reads the settings, settles what the last run left, and says in the record
 /// what is in force. With a fault in the settings it still does the rest, so
-/// that no job says it is at work while no service runs. Returns the keys of the
-/// jobs that cannot be read.
-fn start(folder: &Folder, home: &Path) -> Result<Vec<String>, Trouble> {
+/// that no job says it is at work while no service runs.
+fn start(folder: &Folder, home: &Path) -> Result<(), Trouble> {
     let lock = folder.lock_to_begin()?;
     let mut record = lock.begin()?;
     let read = settings::read(&settings_path(home));
@@ -105,22 +111,8 @@ fn start(folder: &Folder, home: &Path) -> Result<Vec<String>, Trouble> {
         eprintln!("shirabe: {remark}");
     }
 
-    let mut unread = Vec::new();
-    let mut has_stray = false;
-    for key in folder.keys()? {
-        match folder.job(&key) {
-            Ok(Some(mut job)) => {
-                if job.settle() {
-                    lock.write_job(&key, &job)?;
-                }
-                has_stray |= is_stray(&key, &job, &record);
-            }
-            Ok(None) => {}
-            Err(_) => unread.push(key),
-        }
-    }
-    if !unread.is_empty() {
-        let damaged = unread.len();
+    let Found { damaged, has_stray } = look_through(folder, &lock, &record, None)?;
+    if damaged > 0 {
         eprintln!("shirabe: files of jobs that cannot be read, left alone: {damaged}");
     }
 
@@ -132,14 +124,44 @@ fn start(folder: &Folder, home: &Path) -> Result<Vec<String>, Trouble> {
     if has_stray {
         return Err(stray());
     }
-    lock.write_alive()?;
-    Ok(unread)
+    lock.write_alive()
 }
 
-/// A job that waits, but that the record does not name as its newest, would
-/// never begin. This program leaves none; an older copy put back may.
-fn is_stray(key: &str, job: &Job, record: &Record) -> bool {
-    !job.has_ended() && record.newest.as_deref() != Some(key)
+struct Found {
+    /// How many files of jobs cannot be read.
+    damaged: usize,
+    /// Whether a job waits that the record does not name as its newest. It would
+    /// never begin. This program leaves none; an older copy put back may.
+    has_stray: bool,
+}
+
+/// Settles every job that no look-up is at work on.
+fn look_through(
+    folder: &Folder,
+    lock: &Locked,
+    record: &Record,
+    at_work: Option<&str>,
+) -> Result<Found, Trouble> {
+    let mut found = Found {
+        damaged: 0,
+        has_stray: false,
+    };
+    for key in folder.keys()? {
+        if at_work == Some(key.as_str()) {
+            continue;
+        }
+        match folder.job(&key) {
+            Ok(Some(mut job)) => {
+                if job.settle() {
+                    lock.write_job(&key, &job)?;
+                }
+                found.has_stray |= !job.has_ended() && record.newest.as_ref() != Some(&key);
+            }
+            Ok(None) => {}
+            Err(_) => found.damaged += 1,
+        }
+    }
+    Ok(found)
 }
 
 fn stray() -> Trouble {
@@ -150,49 +172,13 @@ fn stray() -> Trouble {
     )
 }
 
-/// Settles the jobs whose files could not be read and were mended since,
-/// whatever job is the newest by now.
-fn revisit(folder: &Folder, unread: &mut Vec<String>, work: Option<&Work>) -> Result<(), Trouble> {
-    let is_at_work = |key: &String| work.is_some_and(|work| work.key == *key);
-    if !unread
-        .iter()
-        .any(|key| !is_at_work(key) && folder.job(key).is_ok())
-    {
-        return Ok(());
-    }
-    let lock = folder.lock()?;
-    let record = folder.record()?;
-    let mut left = Vec::new();
-    for key in unread.drain(..) {
-        if is_at_work(&key) {
-            left.push(key);
-            continue;
-        }
-        match folder.job(&key) {
-            Ok(Some(mut job)) => {
-                if job.settle() {
-                    lock.write_job(&key, &job)?;
-                }
-                if is_stray(&key, &job, &record) {
-                    return Err(stray());
-                }
-            }
-            Ok(None) => {}
-            Err(_) => left.push(key),
-        }
-    }
-    *unread = left;
-    Ok(())
-}
-
 /// Begins the newest job if it waits.
 fn next(folder: &Folder, look_up: &Arc<dyn LookUp>) -> Result<Option<Work>, Trouble> {
     let Some(key) = folder.record()?.newest else {
         return Ok(None);
     };
-    // One that cannot be read is left alone, here and below. One that has ended
-    // may still lack its last numbers, if its file was damaged until now.
-    if !matches!(folder.job(&key), Ok(Some(job)) if !(job.has_ended() && job.cost_final)) {
+    // One that cannot be read is left alone, here and below.
+    if !matches!(folder.job(&key), Ok(Some(job)) if !job.has_ended()) {
         return Ok(None);
     }
     let lock = folder.lock()?;

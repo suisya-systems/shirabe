@@ -2,8 +2,8 @@
 
 mod common;
 
-use std::fs;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -83,6 +83,7 @@ fn a_folder_replaced_by_a_link_stops_the_running_service() {
 #[test]
 fn an_ended_job_gets_its_last_numbers_once_it_is_mended() {
     let home = Home::new(programs());
+    home.steer("pulse-ms", "50");
     home.serve().kill();
     let desk = home.desk();
     home.ask(&desk, ask(K1), REQUEST).job();
@@ -104,6 +105,7 @@ fn an_ended_job_gets_its_last_numbers_once_it_is_mended() {
 #[test]
 fn an_older_job_gets_its_last_numbers_while_another_is_at_work() {
     let home = Home::new(programs());
+    home.steer("pulse-ms", "50");
     home.serve().kill();
     let desk = home.desk();
     home.cancel(&desk, K1).job();
@@ -145,6 +147,83 @@ fn a_waiting_job_that_the_record_does_not_name_is_not_passed_over() {
     let _service = home.serve();
     home.ask(&desk, ask(K2), REQUEST).job();
     home.wait_for_state(&desk, K2, "working");
+}
+
+#[test]
+fn a_waiting_job_that_comes_to_be_unnamed_stops_the_running_service() {
+    let home = Home::new(programs());
+    home.steer("pulse-ms", "50");
+    home.serve().kill();
+    let desk = home.desk();
+    let path = home.folder().join("record.json");
+    let before = fs::read(&path).unwrap();
+    home.ask(&desk, ask(K1), REQUEST).job();
+    let waiting = fs::read(home.job_file(K1)).unwrap();
+    fs::remove_file(home.job_file(K1)).unwrap();
+    replace(&path, &before);
+
+    let service = home.serve();
+    replace(&home.job_file(K1), &waiting);
+    let ended = service.wait();
+    assert_eq!(ended.status.code(), Some(78), "{}", ended.log);
+    assert_eq!(home.calls(), 0);
+}
+
+#[test]
+fn a_record_lost_in_the_middle_of_a_look_up_stops_the_service() {
+    let programs = programs();
+    for damaged in [None, Some(b"{")] {
+        let home = Home::new(programs);
+        home.steer("pulse-ms", "50");
+        let service = home.serve();
+        let desk = home.desk();
+        home.ask(&desk, ask(K1), REQUEST).job();
+        home.wait_for_calls(1);
+        let path = home.folder().join("record.json");
+        let away = home.path.join("away");
+        fs::copy(&path, &away).unwrap();
+        match damaged {
+            Some(bytes) => replace(&path, bytes),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        let ended = service.wait();
+        assert_eq!(ended.status.code(), Some(78), "{}", ended.log);
+
+        // Put back, all is as after a crash.
+        fs::rename(&away, &path).unwrap();
+        let _service = home.serve();
+        assert_eq!(home.show(&desk, K1).job()["reason"], "interrupted");
+        assert_eq!(home.calls(), 1);
+    }
+}
+
+/// Whoever wrote the job may have been killed before its sync. That the sync is
+/// made again shows where it cannot be: in a folder that must not be read.
+#[test]
+fn a_repeated_call_is_answered_only_once_the_job_is_sure_to_last() {
+    let home = Home::new(programs());
+    home.serve().kill();
+    let desk = home.desk();
+    home.ask(&desk, ask(K1), REQUEST).job();
+    home.cancel(&desk, K2).job();
+    home.forget(&desk, K3).job();
+    let repeat = || {
+        [
+            home.ask(&desk, ask(K1), REQUEST),
+            home.cancel(&desk, K2),
+            home.forget(&desk, K3),
+        ]
+    };
+    let jobs = home.folder().join("jobs");
+    fs::set_permissions(&jobs, Permissions::from_mode(0o300)).unwrap();
+    let blocked = repeat();
+    fs::set_permissions(&jobs, Permissions::from_mode(0o700)).unwrap();
+    for out in blocked {
+        out.assert_ended(1);
+    }
+    for out in repeat() {
+        out.job();
+    }
 }
 
 #[test]
@@ -237,6 +316,23 @@ fn the_readme_puts_a_mended_file_in_place() {
     assert!(!run(half.to_str().unwrap()).status.success());
     assert_eq!(fs::read(home.job_file(K1)).unwrap(), b"{");
     home.ask(&desk, ask(K1), REQUEST).assert_ended(1);
+
+    // Nothing goes into a folder that stands there, nor behind a link to one.
+    let elsewhere = home.path.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    for is_link in [false, true] {
+        fs::remove_file(home.job_file(K1)).unwrap();
+        if is_link {
+            symlink(&elsewhere, home.job_file(K1)).unwrap();
+        } else {
+            fs::create_dir(home.job_file(K1)).unwrap();
+        }
+        assert!(!run("/usr/bin:/bin").status.success());
+        assert_eq!(fs::read_dir(home.job_file(K1)).unwrap().count(), 0);
+        // Moved away, as the README says.
+        fs::rename(home.job_file(K1), home.path.join(format!("away-{is_link}"))).unwrap();
+        fs::write(home.job_file(K1), b"{").unwrap();
+    }
 
     let out = run("/usr/bin:/bin");
     assert!(out.status.success());

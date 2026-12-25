@@ -119,10 +119,12 @@ Each job is one file, `jobs/<key>.json` in the folder. If one is damaged, the se
 
    ```sh
    file=jobs/THE-KEY.json
-   (umask 077; cat > mended) <<'END' && mv -f mended "$file"
+   (umask 077; cat > mended) <<'END' && [ ! -d "$file" ] && mv -f mended "$file"
    {"state":"forgotten","taken":true,"worked_seconds":0,"cost":"0.00","cost_final":true}
    END
    ```
+
+   If there is a folder, or a link to one, where the file should be, this changes nothing. Then stop the calling program too, move that thing away with `mv "$file" elsewhere`, and give the commands above again.
 
    The damaged file stays until the new one takes its place. Do not delete it first: the commands work while the service is stopped, so an `ask` could come in between.
 
