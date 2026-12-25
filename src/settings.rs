@@ -172,6 +172,10 @@ fn amount(value: &DeValue) -> Result<Value, Kind> {
         DeValue::Float(number) => number.as_str(),
         _ => return Err(Kind::Unreadable),
     };
+    // Its form comes first: with too many decimals even a zero is unreadable.
+    if Amount::parse(number.trim_start_matches(['+', '-'])).is_none() {
+        return Err(Kind::Unreadable);
+    }
     match Amount::parse(positive(number)?) {
         Some(amount) if amount < Amount::TOO_LARGE => Ok(Value::Amount(amount)),
         _ => Err(Kind::Unreadable),

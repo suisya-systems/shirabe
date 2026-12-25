@@ -108,9 +108,12 @@ Each job is one file, `jobs/<key>.json` in the folder. If one is damaged, the se
    cd ~/.local/share/shirabe
    desk=$(sed 's/.*"desk":"\([0-9a-f]*\)".*/\1/' record.json)
    for file in jobs/*.json; do
-     shirabe show --desk "$desk" --key "$(basename "$file" .json)" >/dev/null 2>&1 || echo "$file"
+     shirabe show --desk "$desk" --key "$(basename "$file" .json)" 2>&1 >/dev/null |
+       grep -Eq 'the file of a job (is damaged|is not|does not)' && echo "$file"
    done
    ```
+
+   It names only files that are damaged themselves. If it names none and `shirabe show` still fails, go by what `show` says: a file that cannot be read for its permissions is not damaged, and a damaged `alive.json` is written anew when the service starts.
 
 3. Put this in place of the file, with its name in the first line:
 
@@ -135,13 +138,13 @@ Each job is one file, `jobs/<key>.json` in the folder. If one is damaged, the se
 
 **Do not put back a copy that says `waiting`.** The job may have worked since then; it would work and cost a second time. Use the line in step 3.
 
-If `record.json` is lost or damaged, or the folder `jobs` is lost, the service stops and makes nothing new in its place. Put back what was lost. If all you have is an older copy, do this before you start the service, since the copy does not know what came after it:
+If `record.json` is lost or damaged, or the folder `jobs` is lost, the service stops and makes nothing new in its place. Stop the calling program too before you put anything back, and start it again last.
 
-- Forget each job that says `waiting`, or it may work and cost a second time: `shirabe forget --desk D --key K`. In the folder, `grep -l '"state":"waiting"' jobs/*.json` names their files.
-- Forget again what you had told shirabe to forget since then.
-- The key of a job that is not in the copy is usable again: an `ask` with it is taken as a new job. `shirabe forget` with that key closes it.
+- **`record.json`**: any copy of this desk's own file will do. The keys are in `jobs`, so none becomes usable again.
+- **`jobs`**: a copy will do only if you are sure that no job was asked, cancelled or forgotten after it was made. A key that the copy does not know is usable again: an `ask` with it is taken as a new job and costs a second time.
+- After either, and before you start the service, forget each job that says `waiting`; it may have worked since the copy was made. `grep -l '"state":"waiting"' jobs/*.json` names their files, and the command is `shirabe forget --desk D --key K`.
 
-Only if you give up the whole record, move the folder away; the next start then makes a new desk with a new name, and every old key is free again.
+**If you are not sure, begin anew:** move the folder away and start the service. It makes a new desk with a new name. The new desk knows none of the old keys, but every call that still names the old desk is refused.
 
 ## Work on it
 

@@ -4,10 +4,11 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use common::{Home, K1, K2, REQUEST, ask, programs, replace, snapshot};
+use common::{Home, K1, K2, K3, REQUEST, SETTINGS, ask, programs, replace, snapshot};
 use serde_json::{Value, json};
 
 #[test]
@@ -100,6 +101,111 @@ fn an_ended_job_gets_its_last_numbers_once_it_is_mended() {
     assert_eq!(home.calls(), 0);
 }
 
+#[test]
+fn an_older_job_gets_its_last_numbers_while_another_is_at_work() {
+    let home = Home::new(programs());
+    home.serve().kill();
+    let desk = home.desk();
+    home.cancel(&desk, K1).job();
+    home.ask(&desk, ask(K2), REQUEST).job();
+    let mut job: Value = serde_json::from_slice(&fs::read(home.job_file(K1)).unwrap()).unwrap();
+    job["cost_final"] = json!(false);
+    replace(&home.job_file(K1), b"{");
+
+    let _service = home.serve();
+    home.wait_for_state(&desk, K2, "working");
+    replace(&home.job_file(K1), job.to_string().as_bytes());
+    home.wait_for(&desk, K1, |job| job["cost_final"] == true);
+    assert_eq!(home.show(&desk, K2).job()["state"], "working");
+}
+
+#[test]
+fn a_waiting_job_that_the_record_does_not_name_is_not_passed_over() {
+    let home = Home::new(programs());
+    home.serve().kill();
+    let desk = home.desk();
+    home.cancel(&desk, K3).job();
+    home.ask(&desk, ask(K1), REQUEST).job();
+    let path = home.folder().join("record.json");
+    let whole = fs::read(&path).unwrap();
+
+    for newest in [Value::Null, json!(K2), json!(K3)] {
+        let mut record: Value = serde_json::from_slice(&whole).unwrap();
+        record["newest"] = newest;
+        replace(&path, record.to_string().as_bytes());
+        home.ask(&desk, ask(K2), REQUEST).assert_refused("busy");
+        let ended = home.serve_to_end();
+        assert_eq!(ended.status.code(), Some(78), "{record}: {}", ended.log);
+        assert!(!ended.log.contains(K1));
+        assert_eq!(home.show(&desk, K1).job()["state"], "waiting");
+    }
+
+    // What the service asks for lets it go on.
+    home.forget(&desk, K1).job();
+    let _service = home.serve();
+    home.ask(&desk, ask(K2), REQUEST).job();
+    home.wait_for_state(&desk, K2, "working");
+}
+
+#[test]
+fn a_lost_folder_of_jobs_stops_the_running_service() {
+    let home = Home::new(programs());
+    home.steer("pulse-ms", "50");
+    let service = home.serve();
+    fs::rename(home.folder().join("jobs"), home.path.join("away")).unwrap();
+    let ended = service.wait();
+    assert_eq!(ended.status.code(), Some(78), "{}", ended.log);
+    assert!(!home.folder().join("jobs").exists());
+}
+
+#[test]
+fn an_amount_with_too_many_decimals_is_unreadable_whatever_it_is() {
+    let home = Home::new(programs());
+    for (amount, kind) in [
+        ("0.0000000", "unreadable"),
+        ("-1.0000001", "unreadable"),
+        ("0.000000", "zero"),
+        ("-1.000001", "negative"),
+    ] {
+        home.set(&SETTINGS.replace("5.00", amount));
+        let log = home.serve_to_end().log;
+        assert!(
+            log.contains(&format!("most_cost is {kind}")),
+            "{amount}: {log}"
+        );
+    }
+}
+
+/// Else the person would put an empty job in place of a whole one.
+#[test]
+fn the_readmes_search_names_no_whole_job() {
+    let home = Home::new(programs());
+    home.serve().kill();
+    let desk = home.desk();
+    home.cancel(&desk, K1).job();
+    home.cancel(&desk, K2).job();
+    replace(&home.job_file(K2), b"{");
+    let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    let (_, search) = readme.split_once("   desk=$(").unwrap();
+    let (search, _) = search.split_once("```").unwrap();
+    let search = format!("desk=$({search}");
+    let named = || {
+        let bin = Path::new(programs().shirabe).parent().unwrap();
+        let mut shell = home.command("/bin/sh", &["-c", &search]);
+        shell.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        let out = shell.current_dir(home.folder()).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(named(), format!("jobs/{K2}.json\n"));
+
+    replace(&home.folder().join("alive.json"), b"{");
+    home.show(&desk, K1).assert_ended(1);
+    assert_eq!(named(), format!("jobs/{K2}.json\n"));
+    // As the README says, the next start writes that file anew.
+    let _service = home.serve();
+    home.show(&desk, K1).job();
+}
+
 /// The commands themselves, not only the line they write.
 #[test]
 fn the_readme_puts_a_mended_file_in_place() {
@@ -117,15 +223,22 @@ fn the_readme_puts_a_mended_file_in_place() {
         .lines()
         .map(|line| format!("{}\n", line.strip_prefix("   ").unwrap_or(line)))
         .collect();
-    let out = home
-        .command(
-            "/bin/sh",
-            &["-c", &format!("file=jobs/{K1}.json\n{commands}")],
-        )
-        .env("PATH", "/usr/bin:/bin")
-        .current_dir(home.folder())
-        .output()
-        .unwrap();
+    let commands = format!("file=jobs/{K1}.json\n{commands}");
+    let run = |path: &str| {
+        let mut shell = home.command("/bin/sh", &["-c", &commands]);
+        shell.env("PATH", path).current_dir(home.folder());
+        shell.output().unwrap()
+    };
+
+    // Broken off before the last step, as there is no `mv`: the key stays used.
+    let half = home.path.join("half");
+    fs::create_dir(&half).unwrap();
+    symlink("/bin/cat", half.join("cat")).unwrap();
+    assert!(!run(half.to_str().unwrap()).status.success());
+    assert_eq!(fs::read(home.job_file(K1)).unwrap(), b"{");
+    home.ask(&desk, ask(K1), REQUEST).assert_ended(1);
+
+    let out = run("/usr/bin:/bin");
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
 
@@ -134,6 +247,6 @@ fn the_readme_puts_a_mended_file_in_place() {
     assert_eq!(home.job_files(), [format!("{K1}.json")]);
     assert!(!home.folder().join("mended").exists());
     let modes = snapshot(&home.folder());
-    let (mode, _) = &modes[&std::path::PathBuf::from(format!("jobs/{K1}.json"))];
+    let (mode, _) = &modes[&PathBuf::from(format!("jobs/{K1}.json"))];
     assert_eq!(mode & 0o777, 0o600);
 }

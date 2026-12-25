@@ -174,10 +174,16 @@ fn may_begin(
         Some(newest) => folder.job(newest)?,
         None => None,
     };
-    Ok(match newest {
-        Some(job) if !job.has_ended() => Some(Refusal::Busy),
-        _ => None,
-    })
+    if newest.is_some_and(|job| !job.has_ended()) {
+        return Ok(Some(Refusal::Busy));
+    }
+    // The pointer may be wrong, as in a record put back from an older copy.
+    for key in folder.keys()? {
+        if matches!(folder.job(&key), Ok(Some(job)) if !job.has_ended()) {
+            return Ok(Some(Refusal::Busy));
+        }
+    }
+    Ok(None)
 }
 
 /// `cancel` and `forget`: ends the job, or closes a key that is not known yet.

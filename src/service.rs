@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::amount::Amount;
-use crate::folder::{Folder, Trouble, settings_path};
+use crate::folder::{Folder, Record, Trouble, settings_path};
 use crate::job::{Job, Limits, Reason, State};
 use crate::lookup::{LookUp, Stop};
 use crate::settings;
@@ -62,15 +62,20 @@ fn run(home: &Path, look_up: Arc<dyn LookUp>, pace: Pace) -> Result<Never, End> 
     let Some(_serving) = folder.serving()? else {
         return Err(End::Taken);
     };
-    start(&folder, home)?;
+    let mut unread = start(&folder, home)?;
     eprintln!("shirabe: serving");
 
     let mut work: Option<Work> = None;
     let mut last_pulse = Instant::now();
     loop {
+        revisit(&folder, &mut unread, work.as_ref())?;
         match &mut work {
             Some(at_work) => {
                 if at_work.go_on(&folder, pace)? {
+                    // Its last numbers are missing if its file was damaged.
+                    if folder.job(&at_work.key).is_err() {
+                        unread.push(at_work.key.clone());
+                    }
                     work = None;
                 }
             }
@@ -90,37 +95,94 @@ fn run(home: &Path, look_up: Arc<dyn LookUp>, pace: Pace) -> Result<Never, End> 
 
 /// Reads the settings, settles what the last run left, and says in the record
 /// what is in force. With a fault in the settings it still does the rest, so
-/// that no job says it is at work while no service runs.
-fn start(folder: &Folder, home: &Path) -> Result<(), Trouble> {
-    let lock = folder.lock()?;
+/// that no job says it is at work while no service runs. Returns the keys of the
+/// jobs that cannot be read.
+fn start(folder: &Folder, home: &Path) -> Result<Vec<String>, Trouble> {
+    let lock = folder.lock_to_begin()?;
     let mut record = lock.begin()?;
     let read = settings::read(&settings_path(home));
     for remark in &read.remarks {
         eprintln!("shirabe: {remark}");
     }
 
-    let mut damaged = 0;
+    let mut unread = Vec::new();
+    let mut has_stray = false;
     for key in folder.keys()? {
         match folder.job(&key) {
             Ok(Some(mut job)) => {
                 if job.settle() {
                     lock.write_job(&key, &job)?;
                 }
+                has_stray |= is_stray(&key, &job, &record);
             }
             Ok(None) => {}
-            Err(_) => damaged += 1,
+            Err(_) => unread.push(key),
         }
     }
-    if damaged > 0 {
+    if !unread.is_empty() {
+        let damaged = unread.len();
         eprintln!("shirabe: files of jobs that cannot be read, left alone: {damaged}");
     }
 
     record.most = read.ceilings;
     lock.write_record(&record)?;
-    match &record.most {
-        Ok(_) => lock.write_alive(),
-        Err(faults) => Err(Trouble::Mend(settings::list(faults))),
+    if let Err(faults) = &record.most {
+        return Err(Trouble::Mend(settings::list(faults)));
     }
+    if has_stray {
+        return Err(stray());
+    }
+    lock.write_alive()?;
+    Ok(unread)
+}
+
+/// A job that waits, but that the record does not name as its newest, would
+/// never begin. This program leaves none; an older copy put back may.
+fn is_stray(key: &str, job: &Job, record: &Record) -> bool {
+    !job.has_ended() && record.newest.as_deref() != Some(key)
+}
+
+fn stray() -> Trouble {
+    Trouble::Mend(
+        "a job waits that the record does not name as its newest; \
+         forget that job, then start the service again"
+            .into(),
+    )
+}
+
+/// Settles the jobs whose files could not be read and were mended since,
+/// whatever job is the newest by now.
+fn revisit(folder: &Folder, unread: &mut Vec<String>, work: Option<&Work>) -> Result<(), Trouble> {
+    let is_at_work = |key: &String| work.is_some_and(|work| work.key == *key);
+    if !unread
+        .iter()
+        .any(|key| !is_at_work(key) && folder.job(key).is_ok())
+    {
+        return Ok(());
+    }
+    let lock = folder.lock()?;
+    let record = folder.record()?;
+    let mut left = Vec::new();
+    for key in unread.drain(..) {
+        if is_at_work(&key) {
+            left.push(key);
+            continue;
+        }
+        match folder.job(&key) {
+            Ok(Some(mut job)) => {
+                if job.settle() {
+                    lock.write_job(&key, &job)?;
+                }
+                if is_stray(&key, &job, &record) {
+                    return Err(stray());
+                }
+            }
+            Ok(None) => {}
+            Err(_) => left.push(key),
+        }
+    }
+    *unread = left;
+    Ok(())
 }
 
 /// Begins the newest job if it waits.

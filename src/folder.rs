@@ -198,11 +198,21 @@ impl Folder {
 
     /// Waits for the lock that every change is made under.
     pub fn lock(&self) -> Result<Locked<'_>, Trouble> {
-        self.is_still_private()?;
+        self.take_lock(true)
+    }
+
+    /// The same for the start of the service, where `begin` judges what a
+    /// missing folder of jobs means.
+    pub fn lock_to_begin(&self) -> Result<Locked<'_>, Trouble> {
+        self.take_lock(false)
+    }
+
+    fn take_lock(&self, needs_jobs: bool) -> Result<Locked<'_>, Trouble> {
+        self.is_still_there(needs_jobs)?;
         let file = open_lock(&self.path.join("lock"))?;
         file.lock().map_err(failed("the lock cannot be taken"))?;
         // The wait may have been long.
-        self.is_still_private()?;
+        self.is_still_there(needs_jobs)?;
         // Left by a call that was killed; it may hold a text.
         for left in [self.path.join("new"), self.jobs().join("new")] {
             match fs::remove_file(left) {
@@ -218,14 +228,16 @@ impl Folder {
         })
     }
 
-    /// The service runs for long, and either folder may have been put in place
-    /// of another since it looked. `jobs` is not there yet at the first start.
-    fn is_still_private(&self) -> Result<(), Trouble> {
-        if !is_private(&self.path, "the folder")? {
-            return Err(self.lost());
+    /// The service runs for long, and either folder may have been taken away or
+    /// replaced since it looked.
+    fn is_still_there(&self, needs_jobs: bool) -> Result<(), Trouble> {
+        let has_folder = is_private(&self.path, "the folder")?;
+        let has_jobs = is_private(&self.jobs(), "the folder of jobs")?;
+        if has_folder && (has_jobs || !needs_jobs) {
+            Ok(())
+        } else {
+            Err(self.lost())
         }
-        is_private(&self.jobs(), "the folder of jobs")?;
-        Ok(())
     }
 }
 
