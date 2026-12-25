@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -167,6 +167,53 @@ fn a_waiting_job_that_comes_to_be_unnamed_stops_the_running_service() {
     let ended = service.wait();
     assert_eq!(ended.status.code(), Some(78), "{}", ended.log);
     assert_eq!(home.calls(), 0);
+}
+
+#[test]
+fn a_job_that_is_no_longer_named_once_the_lock_is_free_is_not_begun() {
+    let home = Home::new(programs());
+    // Long enough that the service waits for the lock to begin the job, and not
+    // for its sign of life.
+    home.steer("pulse-ms", "2000");
+    home.serve().kill();
+    let desk = home.desk();
+    let path = home.folder().join("record.json");
+    let unnamed = fs::read(&path).unwrap();
+    home.ask(&desk, ask(K1), REQUEST).job();
+    let named = fs::read(&path).unwrap();
+    let waiting = fs::read(home.job_file(K1)).unwrap();
+    fs::remove_file(home.job_file(K1)).unwrap();
+
+    let service = home.serve();
+    let lock = File::options()
+        .write(true)
+        .open(home.folder().join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    replace(&home.job_file(K1), &waiting);
+    replace(&path, &named);
+    thread::sleep(Duration::from_millis(900));
+    replace(&path, &unnamed);
+    drop(lock);
+    let ended = service.wait();
+    assert_eq!(ended.status.code(), Some(78), "{}", ended.log);
+    assert_eq!(home.calls(), 0);
+}
+
+#[test]
+fn a_folder_of_jobs_closed_to_reading_is_for_the_person_to_mend() {
+    let home = Home::new(programs());
+    home.steer("pulse-ms", "50");
+    let service = home.serve();
+    let jobs = home.folder().join("jobs");
+    fs::set_permissions(&jobs, Permissions::from_mode(0o300)).unwrap();
+    let running = service.wait();
+    let starting = home.serve_to_end();
+    fs::set_permissions(&jobs, Permissions::from_mode(0o700)).unwrap();
+    for ended in [running, starting] {
+        assert_eq!(ended.status.code(), Some(78), "{}", ended.log);
+    }
+    home.serve();
 }
 
 #[test]

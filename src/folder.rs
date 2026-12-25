@@ -30,7 +30,15 @@ impl Trouble {
 }
 
 fn failed(what: &str) -> impl FnOnce(io::Error) -> Trouble {
-    move |error| Trouble::Failed(format!("{what}: {error}"))
+    move |error| {
+        let text = format!("{what}: {error}");
+        // Permissions stay as they are until the person changes them.
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            Trouble::Mend(text)
+        } else {
+            Trouble::Failed(text)
+        }
+    }
 }
 
 /// `record.json`

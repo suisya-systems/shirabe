@@ -182,6 +182,9 @@ fn next(folder: &Folder, look_up: &Arc<dyn LookUp>) -> Result<Option<Work>, Trou
         return Ok(None);
     }
     let lock = folder.lock()?;
+    if folder.record()?.newest.as_ref() != Some(&key) {
+        return Ok(None);
+    }
     let Ok(Some(mut job)) = folder.job(&key) else {
         return Ok(None);
     };
