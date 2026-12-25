@@ -128,8 +128,9 @@ fn next(folder: &Folder, look_up: &Arc<dyn LookUp>) -> Result<Option<Work>, Trou
     let Some(key) = folder.record()?.newest else {
         return Ok(None);
     };
-    // One that cannot be read is left alone, here and below.
-    if !matches!(folder.job(&key), Ok(Some(job)) if !job.has_ended()) {
+    // One that cannot be read is left alone, here and below. One that has ended
+    // may still lack its last numbers, if its file was damaged until now.
+    if !matches!(folder.job(&key), Ok(Some(job)) if !(job.has_ended() && job.cost_final)) {
         return Ok(None);
     }
     let lock = folder.lock()?;

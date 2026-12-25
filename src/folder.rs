@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::args::is_hex;
 use crate::job::Job;
@@ -39,7 +39,21 @@ pub struct Record {
     pub desk: String,
     /// What the service last started with: the ceilings, or why it stopped.
     pub most: Result<Ceilings, Vec<Fault>>,
+    /// Always there, if only as `null`: one that is lost is not taken for no job.
+    #[serde(deserialize_with = "present")]
     pub newest: Option<String>,
+}
+
+impl Record {
+    /// Whether its names have their form. The newest key becomes part of a path.
+    fn is_whole(&self) -> bool {
+        is_hex(&self.desk) && self.newest.as_deref().is_none_or(is_hex)
+    }
+}
+
+/// Without this serde would read a missing field as `None`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 /// `alive.json`
@@ -136,7 +150,12 @@ impl Folder {
     }
 
     fn record_if_any(&self) -> Result<Option<Record>, Trouble> {
-        read(&self.path.join("record.json"), "the record")
+        match read::<Record>(&self.path.join("record.json"), "the record")? {
+            Some(record) if !record.is_whole() => {
+                Err(Trouble::Mend("the record is damaged".into()))
+            }
+            record => Ok(record),
+        }
     }
 
     pub fn seen_at(&self) -> Result<Option<u64>, Trouble> {
@@ -179,8 +198,11 @@ impl Folder {
 
     /// Waits for the lock that every change is made under.
     pub fn lock(&self) -> Result<Locked<'_>, Trouble> {
+        self.is_still_private()?;
         let file = open_lock(&self.path.join("lock"))?;
         file.lock().map_err(failed("the lock cannot be taken"))?;
+        // The wait may have been long.
+        self.is_still_private()?;
         // Left by a call that was killed; it may hold a text.
         for left in [self.path.join("new"), self.jobs().join("new")] {
             match fs::remove_file(left) {
@@ -194,6 +216,16 @@ impl Folder {
             folder: self,
             _file: file,
         })
+    }
+
+    /// The service runs for long, and either folder may have been put in place
+    /// of another since it looked. `jobs` is not there yet at the first start.
+    fn is_still_private(&self) -> Result<(), Trouble> {
+        if !is_private(&self.path, "the folder")? {
+            return Err(self.lost());
+        }
+        is_private(&self.jobs(), "the folder of jobs")?;
+        Ok(())
     }
 }
 
@@ -238,6 +270,14 @@ impl Locked<'_> {
 
     pub fn write_job(&self, key: &str, job: &Job) -> Result<(), Trouble> {
         self.write(&self.folder.jobs(), &format!("{key}.json"), job)
+    }
+
+    /// For a job that is found as it should be: whoever wrote it may have been
+    /// killed before its new file was sure to outlast a loss of power.
+    pub fn keep_jobs(&self) -> Result<(), Trouble> {
+        File::open(self.folder.jobs())
+            .and_then(|jobs| jobs.sync_all())
+            .map_err(failed("the record cannot be written"))
     }
 
     pub fn write_alive(&self) -> Result<(), Trouble> {

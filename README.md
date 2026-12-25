@@ -116,11 +116,12 @@ Each job is one file, `jobs/<key>.json` in the folder. If one is damaged, the se
 
    ```sh
    file=jobs/THE-KEY.json
-   rm -f "$file"
-   (umask 077; cat > "$file") <<'END'
+   (umask 077; cat > mended) <<'END' && mv -f mended "$file"
    {"state":"forgotten","taken":true,"worked_seconds":0,"cost":"0.00","cost_final":true}
    END
    ```
+
+   The damaged file stays until the new one takes its place. Do not delete it first: the commands work while the service is stopped, so an `ask` could come in between.
 
    If you know what the job had cost, write that in place of `0.00`: the caller counts with it.
 
@@ -130,9 +131,17 @@ Each job is one file, `jobs/<key>.json` in the folder. If one is damaged, the se
 
 **Do not just delete the file.** That makes the key usable again: shirabe then knows nothing of the job, `show` says `none`, and an `ask` with the same key is taken as a new job, which works and costs a second time.
 
-If you can put back the whole file as it was, that is as good. The job then goes on from what the file says: one that was `working` ends as `failed`, `interrupted`, and one that was `waiting` begins. If you had told shirabe to forget that job after the copy was made, its texts come back with it, so forget it again.
+**A copy of the file from before** can take its place too, while the service is stopped, if it says `done`, `failed`, `cancelled`, `forgotten` or `working`. The key stays closed. One that says `working` ends as `failed`, `interrupted`, and its cost is the one at the time of the copy. If you had told shirabe to forget that job after the copy was made, its texts come back with it, so forget it again.
 
-If `record.json` or the folder `jobs` is lost, the service stops and makes nothing new in its place. Put back what was lost. Only if you give up the whole record, move the folder away; the next start then makes a new desk with a new name, and every old key is free again.
+**Do not put back a copy that says `waiting`.** The job may have worked since then; it would work and cost a second time. Use the line in step 3.
+
+If `record.json` is lost or damaged, or the folder `jobs` is lost, the service stops and makes nothing new in its place. Put back what was lost. If all you have is an older copy, do this before you start the service, since the copy does not know what came after it:
+
+- Forget each job that says `waiting`, or it may work and cost a second time: `shirabe forget --desk D --key K`. In the folder, `grep -l '"state":"waiting"' jobs/*.json` names their files.
+- Forget again what you had told shirabe to forget since then.
+- The key of a job that is not in the copy is usable again: an `ask` with it is taken as a new job. `shirabe forget` with that key closes it.
+
+Only if you give up the whole record, move the folder away; the next start then makes a new desk with a new name, and every old key is free again.
 
 ## Work on it
 

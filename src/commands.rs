@@ -85,7 +85,10 @@ pub fn run(command: Command) -> Result<String, Stopped> {
                     Said::Refused(Refusal::Desk)
                 } else {
                     match folder.job(&key)? {
-                        Some(job) if job.is_same_ask(&limits, &request) => view(&folder, job)?,
+                        Some(job) if job.is_same_ask(&limits, &request) => {
+                            lock.keep_jobs()?;
+                            view(&folder, job)?
+                        }
                         Some(_) => Said::Refused(Refusal::Key),
                         None => match may_begin(&folder, &record, &limits)? {
                             Some(refusal) => Said::Refused(refusal),
@@ -188,7 +191,9 @@ fn end(folder: &Folder, key: &str, how: fn(&mut Job), closed: State) -> Result<S
         }
         None => Job::closed(closed),
     };
-    if before.as_ref() != Some(&after) {
+    if before.as_ref() == Some(&after) {
+        lock.keep_jobs()?;
+    } else {
         lock.write_job(key, &after)?;
     }
     view(folder, after)
