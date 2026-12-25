@@ -1,0 +1,14 @@
+[Unit]
+Description=shirabe looks into one question at a time
+
+[Service]
+ExecStart=%h/.cargo/bin/shirabe serve
+Restart=on-failure
+RestartSec=10
+# Only the person can mend what ends it with 78.
+RestartPreventExitStatus=78
+# A memory dump would keep a job's text where "forget" cannot reach it.
+LimitCORE=0
+
+[Install]
+WantedBy=default.target
