@@ -1,0 +1,8 @@
+[package]
+name = "shirabe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Looks into one question and returns one page with its sources"
+license = "MIT"
+publish = false
