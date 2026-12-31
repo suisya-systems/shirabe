@@ -1,13 +1,14 @@
 //! Rare cases of the talk, beside `tests/talk_kind.rs`: names of errors that
-//! could carry a text into the log, and settings that are far too long.
+//! could carry a text into the log, settings that are far too long, a great many
+//! sources, and addresses with a malformed host.
 
 mod common;
 
 use std::fs;
 
-use common::provider::{Used, answer, error, text};
+use common::provider::{Used, answer, cited, error, found, text};
 use common::{Desk, Home, K1, K2, Out, REQUEST, Service, ask, programs};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const TALK: &str = "most_minutes = 3
 most_cost = 0.50
@@ -69,6 +70,62 @@ fn an_unknown_name_of_an_error_is_not_in_the_log() {
     assert_eq!(log.matches("overloaded_error").count(), 2, "{log}");
     // A request without a whole answer has its line too.
     assert_eq!(log.matches("talk request: estimate ").count(), 4, "{log}");
+}
+
+/// Answers one question with these blocks and returns the parts of the reply.
+fn parts_of(blocks: &[Value]) -> Value {
+    let (home, desk, _service) = serve(TALK);
+    let reply = answer("end_turn", blocks, Used(100, 20, 30, 40, 0));
+    home.steer("talk-replies/1", &format!("200\n{reply}"));
+    ask_talk(&home, &desk, K1).job();
+    let job = home.wait_for_end(&desk, K1);
+    assert_eq!(job["state"], "done", "{}", job["reason"]);
+    job["reply"]["parts"].clone()
+}
+
+/// Compared each with each they would keep the service busy for minutes, and a
+/// look-up beside it would be lost with it.
+#[test]
+fn a_great_many_sources_are_told_apart_in_time() {
+    let many = 100_000;
+    let address = |number: usize| format!("https://example.com/{number:06}");
+    let mut citations: Vec<Value> = (0..many).map(|it| found(&address(it), "A page")).collect();
+    citations.push(found(&address(0), "A page"));
+    let parts = parts_of(&[cited("A tower.", &citations)]);
+    let sources = parts[0]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), many);
+    for at in [0, 1, many - 1] {
+        assert_eq!(sources[at]["web"]["address"], address(at));
+    }
+}
+
+#[test]
+fn an_address_with_a_malformed_host_is_no_source() {
+    let good = [
+        "https://example.com",
+        "https://example.com:8080/a",
+        "https://[2001:db8::1]:443/a",
+        "https://192.0.2.1/a?b:c",
+        "https://灯台.example/a",
+    ];
+    let bad = [
+        "https://example.com:bad/",
+        "https://example.com:99999/",
+        "https://[broken/",
+        "https://[broken]/",
+        "https://[2001:db8::1]x/",
+        "https://exam|ple.com/",
+    ];
+    let block = |address: &&str| cited("A tower.", &[found(address, "A page")]);
+    let parts = parts_of(&good.iter().map(block).collect::<Vec<_>>());
+    let parts = parts.as_array().unwrap();
+    assert_eq!(parts.len(), good.len());
+    for (part, address) in parts.iter().zip(good) {
+        assert_eq!(part["sources"][0]["web"]["address"], address);
+    }
+    let parts = parts_of(&bad.iter().map(block).collect::<Vec<_>>());
+    let text = "A tower.".repeat(bad.len());
+    assert_eq!(parts, json!([{"kind": "explained", "text": text}]));
 }
 
 #[test]

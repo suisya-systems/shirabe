@@ -5,7 +5,7 @@
 //! in is in the order, and all that comes out is the reservations, the costs
 //! and the reply, so it can be moved into a process of its own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -130,7 +130,7 @@ impl Question {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum HandedKind {
     Summary,
@@ -140,7 +140,7 @@ enum HandedKind {
 }
 
 /// Which of the texts handed over. They are numbered from 1 in their order.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Handed {
     handed: HandedKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,14 +203,14 @@ enum PartKind {
     Explained,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 enum Source {
     Web { web: Web },
     Handed(Handed),
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Web {
     title: String,
     address: String,
@@ -520,9 +520,11 @@ fn parts(texts: &[Value], handed: &[Handed]) -> Vec<Part> {
             continue;
         }
         let mut sources = Vec::new();
+        // The provider sets no bound to their number.
+        let mut seen = HashSet::new();
         for citation in block["citations"].as_array().into_iter().flatten() {
             if let Some(source) = source(citation, handed)
-                && !sources.contains(&source)
+                && seen.insert(source.clone())
             {
                 sources.push(source);
             }

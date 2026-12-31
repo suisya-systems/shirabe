@@ -1,5 +1,7 @@
 //! Makes the page out of the last answer's text and the sources it cites.
 
+use std::net::Ipv6Addr;
+
 use serde_json::Value;
 
 /// Characters (Unicode scalar values) of a page, its sources and notes included.
@@ -194,7 +196,7 @@ pub fn web_address(address: &str) -> Option<(String, bool)> {
     shown(address)?;
     let site = rest.split(['/', '?', '#', '\\']).next()?;
     let site = site.rsplit('@').next()?;
-    if site.split(':').next()?.is_empty() {
+    if !is_host_with_port(site) {
         return None;
     }
     if length(address) <= MOST_FOR_ADDRESS {
@@ -202,6 +204,31 @@ pub fn web_address(address: &str) -> Option<(String, bool)> {
     } else {
         Some((format!("{scheme}://{site}"), true))
     }
+}
+
+/// A name or an address of the internet, and a port if there is a colon.
+fn is_host_with_port(site: &str) -> bool {
+    let (is_host, port) = if let Some(rest) = site.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match after.strip_prefix(':') {
+            None if !after.is_empty() => return false,
+            port => port,
+        };
+        (host.parse::<Ipv6Addr>().is_ok(), port)
+    } else {
+        let (host, port) = match site.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (site, None),
+        };
+        // Not only ASCII: a name may stand there in its own script.
+        let is_forbidden = |it: char| it.is_ascii() && !it.is_ascii_alphanumeric();
+        let is_name = !host.is_empty() && !host.replace(['.', '-', '_'], "").contains(is_forbidden);
+        (is_name, port)
+    };
+    let is_port = |port: &str| port.bytes().all(|it| it.is_ascii_digit());
+    is_host && port.is_none_or(|port| is_port(port) && port.parse::<u16>().is_ok())
 }
 
 /// The address as it is, or the site alone when it is too long. `None` when it
