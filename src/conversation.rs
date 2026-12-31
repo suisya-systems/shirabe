@@ -110,6 +110,14 @@ enum Kind {
     },
 }
 
+impl Kind {
+    /// Whether it is sent only as long as the search may go on. After that a
+    /// kept text is the page, or an early write-up is sent.
+    fn ends_with_the_search(self) -> bool {
+        matches!(self, Kind::Search | Kind::WriteUp { is_early: false })
+    }
+}
+
 /// Why there is no answer to a request.
 enum No {
     Late,
@@ -152,7 +160,7 @@ impl Conversation<'_> {
                     if let Some(kept) = &self.kept {
                         return Ok(page(kept, true));
                     }
-                    if kind == Kind::Search {
+                    if kind.ends_with_the_search() {
                         kind = Kind::WriteUp { is_early: true };
                         continue;
                     }
@@ -187,11 +195,7 @@ impl Conversation<'_> {
             } else if has_text_to_end_with && draft.has_text() {
                 return Ok(page(&draft, false));
             } else if has_text_to_end_with {
-                let is_early = self.is_time_to_wind_down();
-                if is_early && let Some(kept) = &self.kept {
-                    return Ok(page(kept, true));
-                }
-                Kind::WriteUp { is_early }
+                Kind::WriteUp { is_early: false }
             } else if answer.stop_reason == "pause_turn" {
                 Kind::Search
             } else {
@@ -207,7 +211,7 @@ impl Conversation<'_> {
     /// Reserves the most that a request may cost, sends it, and settles.
     fn ask(&mut self, kind: Kind) -> Result<Answer, No> {
         let asking = &self.order.asking;
-        if kind == Kind::Search && self.is_time_to_wind_down() {
+        if kind.ends_with_the_search() && self.is_time_to_wind_down() {
             return Err(No::Late);
         }
         let (messages, added) = self.messages_for(kind)?;
@@ -220,9 +224,14 @@ impl Conversation<'_> {
             Kind::WriteUp { .. } => for_write_up(asking, size),
             Kind::First | Kind::Search => for_search(asking, size),
         };
-        let until = match kind {
-            Kind::Search => self.order.winds_down,
-            Kind::First | Kind::WriteUp { .. } => self.order.ends,
+        let search = self.spent.plus(for_search(asking, size));
+        if kind.ends_with_the_search() && search > self.order.limits.cost {
+            return Err(No::TooMuch);
+        }
+        let until = if kind.ends_with_the_search() {
+            self.order.winds_down
+        } else {
+            self.order.ends
         };
         match self.purse.reserve(reserved, until) {
             Word::Granted => {}

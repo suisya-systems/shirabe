@@ -178,6 +178,86 @@ fn a_kept_text_is_the_page_once_the_search_winds_down() {
     }
 }
 
+/// Far below the percentage, another search does not fit any more, and a
+/// write-up does.
+#[test]
+fn the_search_winds_down_when_another_one_does_not_fit() {
+    let used = Used(2000, 0, 0, 2000, 0);
+    for has_kept in [true, false] {
+        let home = Home::new(programs()).with_provider();
+        let _service = home.serve();
+        let desk = home.desk();
+        let cost = "0.16";
+        home.ask(&desk, Ask { cost, ..ask(K1) }, REQUEST).job();
+        let mut number = 1;
+        if has_kept {
+            home.wait_for_request(&desk, K1, number);
+            let blocks = [search("s1"), refused("s1"), text("A tower, so far.")];
+            home.answer_request(number, &answer("end_turn", &blocks, LITTLE));
+            number += 1;
+        }
+        home.wait_for_request(&desk, K1, number);
+        home.answer_request(number, &answer("end_turn", &[thinking("Hm.")], used));
+        if !has_kept {
+            number += 1;
+            let write_up = home.wait_for_request(&desk, K1, number);
+            assert_eq!(write_up["tool_choice"], json!({"type": "none"}));
+            let blocks = [text("A tower, so far.")];
+            home.answer_request(number, &answer("end_turn", &blocks, LITTLE));
+        }
+        let job = home.wait_for_end(&desk, K1);
+        let page = job["page"].as_str().unwrap_or_default();
+        assert!(page.starts_with("A tower, so far."), "{job}");
+        assert!(page.contains(EARLY), "{job}");
+        assert_eq!(job["cost"], money(RATES.cost(LITTLE) + RATES.cost(used)));
+        assert_eq!(home.requests(), 2);
+    }
+}
+
+#[test]
+fn a_write_up_that_waited_past_the_winding_down_gives_way_to_a_kept_text() {
+    let home = Home::new(programs()).with_provider();
+    home.steer("minute-ms", "5000");
+    home.set(&settings(&[("wind_down_percent", "25")]));
+    let _service = home.serve();
+    let desk = home.desk();
+    let minutes = "4";
+    home.ask(&desk, Ask { minutes, ..ask(K1) }, REQUEST).job();
+    home.wait_for_request(&desk, K1, 1);
+    let blocks = [search("s1"), refused("s1"), text("A tower, so far.")];
+    home.answer_request(1, &answer("end_turn", &blocks, LITTLE));
+    home.wait_for_request(&desk, K1, 2);
+    let lock = home.hold_lock();
+    // There is time enough when the write-up asks for its reservation.
+    home.answer_request(2, &answer("end_turn", &[thinking("Hm.")], LITTLE));
+    // The search winds down 5 s after the job has begun.
+    thread::sleep(Duration::from_millis(5100));
+    drop(lock);
+    let job = home.wait_for(&desk, K1, |job| {
+        job["cost_final"] == true || home.requests() > 2
+    });
+    assert_eq!(home.requests(), 2);
+    let page = job["page"].as_str().unwrap_or_default();
+    assert!(page.starts_with("A tower, so far."), "{job}");
+    assert!(page.contains(EARLY));
+    assert_eq!(job["cost"], money(2 * RATES.cost(LITTLE)));
+}
+
+#[test]
+fn a_paused_answer_with_a_cut_call_is_not_sent_back() {
+    let home = Home::new(programs()).with_provider();
+    let _service = home.serve();
+    let desk = home.desk();
+    home.ask(&desk, ask(K1), REQUEST).job();
+    home.wait_for_request(&desk, K1, 1);
+    let cut = answer_cut_in_a_call(&[text("I look.")], LITTLE);
+    home.answer_request(1, &cut.replace("max_tokens", "pause_turn"));
+    let job = home.wait_for_end(&desk, K1);
+    assert_eq!(job["reason"], "error", "{job}");
+    assert_eq!(job["cost"], money(RATES.cost(LITTLE)));
+    assert_eq!(home.requests(), 1);
+}
+
 #[test]
 fn a_service_that_fails_during_a_request_leaves_its_reservation() {
     let home = Home::new(programs()).with_provider();
