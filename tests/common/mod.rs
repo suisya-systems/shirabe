@@ -3,6 +3,8 @@
 // Each test file uses a part of this.
 #![allow(dead_code)]
 
+pub mod provider;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -22,17 +24,30 @@ pub const K3: &str = "33333333333333333333333333333333";
 pub const OTHER_DESK: &str = "dddddddddddddddddddddddddddddddd";
 pub const REQUEST: &str = "What is a lighthouse?\n\"灯台\" \\ and its light.\n";
 
+/// Tests change some of these by their text, so the ceilings' `60` and `5.00`
+/// stand here once.
 pub const SETTINGS: &str = "most_minutes = 60
 most_cost = 5.00
 most_wait_hours = 72
 currency = \"USD\"
+wind_down_percent = 75
+model = \"claude-opus-5-6\"
+prices.input = 4.0
+prices.cache_write = 5.0
+prices.cache_read = 0.2
+prices.output = 20.0
+prices.search = 10.0
+request_searches = 2
+request_fetches = 1
+page_tokens = 100
+answer_tokens = 200
 ";
 
 /// More than a pipe holds: once it is written, its reader has begun to read.
 pub const MORE_THAN_A_PIPE: usize = 1 << 20;
 
 /// Only ends a test that hangs.
-const WATCHDOG: Duration = Duration::from_secs(60);
+pub const WATCHDOG: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 pub struct Programs {
@@ -269,7 +284,13 @@ impl Home {
     /// Starts the service with the steered look-up and waits until it serves.
     #[track_caller]
     pub fn serve(&self) -> Service {
-        let mut service = self.begin_service(self.programs.stand_in);
+        self.serve_with(&[])
+    }
+
+    /// The same with these variables in its environment.
+    #[track_caller]
+    pub fn serve_with(&self, variables: &[(&str, &str)]) -> Service {
+        let mut service = self.begin_service_with(self.programs.stand_in, variables);
         service.wait_until_serving();
         service
     }
@@ -288,10 +309,15 @@ impl Home {
     }
 
     fn begin_service(&self, program: &str) -> Service {
+        self.begin_service_with(program, &[])
+    }
+
+    fn begin_service_with(&self, program: &str, variables: &[(&str, &str)]) -> Service {
         let number = self.logs.fetch_add(1, Ordering::Relaxed);
         let log = self.path.join(format!("log-{number}"));
         let child = self
             .command(program, &["serve"])
+            .envs(variables.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&log).unwrap())

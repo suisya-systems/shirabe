@@ -188,6 +188,32 @@ fn a_job_whose_time_is_used_up_fails_without_any_word_of_its_look_up() {
     assert_eq!(home.show(&desk, K2).job()["state"], "working");
 }
 
+/// The time limit goes by the moment the look-up returned, not by the moment
+/// the service gets to write it down.
+#[test]
+fn a_page_from_before_the_limit_counts_however_long_the_lock_is_held() {
+    let home = Home::new(programs());
+    home.steer("minute-ms", "1500");
+    let _service = home.serve();
+    let desk = home.desk();
+    let short = Ask {
+        minutes: "2",
+        ..ask(K1)
+    };
+    home.ask(&desk, short, REQUEST).job();
+    home.wait_for_calls(1);
+    // The job has begun by now, so its time is used up within 3 s from here.
+    let lock = home.hold_lock();
+    home.steer("page", "a page in time");
+    thread::sleep(Duration::from_millis(3200));
+    drop(lock);
+
+    let job = home.wait_for(&desk, K1, |job| job["cost_final"] == true);
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(job["page"], "a page in time");
+    assert!(job["worked_seconds"].as_u64() < Some(3));
+}
+
 #[test]
 fn a_look_up_that_does_not_stop_ends_the_service_as_a_crash() {
     let home = Home::new(programs());
