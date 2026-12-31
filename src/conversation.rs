@@ -211,8 +211,15 @@ impl Conversation<'_> {
     /// Reserves the most that a request may cost, sends it, and settles.
     fn ask(&mut self, kind: Kind) -> Result<Answer, No> {
         let asking = &self.order.asking;
-        if kind.ends_with_the_search() && self.is_time_to_wind_down() {
-            return Err(No::Late);
+        // Before its messages are made: an answer that cannot be sent back is no
+        // error where nothing more would be searched.
+        if kind.ends_with_the_search() {
+            if self.is_time_to_wind_down() {
+                return Err(No::Late);
+            }
+            if !self.has_enough_for_a_search() {
+                return Err(No::TooMuch);
+            }
         }
         let (messages, added) = self.messages_for(kind)?;
         let body = body(asking, &messages, kind).to_string();
@@ -224,14 +231,6 @@ impl Conversation<'_> {
             Kind::WriteUp { .. } => for_write_up(asking, size),
             Kind::First | Kind::Search => for_search(asking, size),
         };
-        if let Kind::WriteUp { is_early: false } = kind {
-            // The search that could be sent in its place has its own message.
-            let on = user(SEARCH_ON).to_string().len() as u128;
-            let size = size.saturating_sub(added as u128).saturating_add(on);
-            if self.spent.plus(for_search(asking, size)) > self.order.limits.cost {
-                return Err(No::TooMuch);
-            }
-        }
         let until = if kind.ends_with_the_search() {
             self.order.winds_down
         } else {
@@ -272,6 +271,20 @@ impl Conversation<'_> {
             usage.tokens().max(held)
         });
         Ok(answer)
+    }
+
+    /// Whether another search would fit into the cost, also where a write-up is
+    /// what would be sent.
+    fn has_enough_for_a_search(&self) -> bool {
+        let has_ended = self.last.as_ref().is_some_and(|last| last.has_ended);
+        let added = if has_ended {
+            user(SEARCH_ON).to_string().len()
+        } else {
+            0
+        };
+        // It is there after each answer that the conversation goes on from.
+        let size = self.size.unwrap_or(0).saturating_add(added as u128);
+        self.spent.plus(for_search(&self.order.asking, size)) <= self.order.limits.cost
     }
 
     fn is_time_to_wind_down(&self) -> bool {

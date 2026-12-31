@@ -263,6 +263,42 @@ fn a_paused_answer_with_a_cut_call_is_not_sent_back() {
     assert_eq!(home.requests(), 1);
 }
 
+/// Where no other search fits, it need not be sent back.
+#[test]
+fn a_paused_answer_with_a_cut_call_does_not_keep_the_search_from_winding_down() {
+    let used = Used(2000, 0, 0, 2000, 0);
+    for has_kept in [true, false] {
+        let home = Home::new(programs()).with_provider();
+        let _service = home.serve();
+        let desk = home.desk();
+        let cost = "0.16";
+        home.ask(&desk, Ask { cost, ..ask(K1) }, REQUEST).job();
+        let mut number = 1;
+        if has_kept {
+            home.wait_for_request(&desk, K1, number);
+            let blocks = [search("s1"), refused("s1"), text("A tower, so far.")];
+            home.answer_request(number, &answer("end_turn", &blocks, LITTLE));
+            number += 1;
+        }
+        home.wait_for_request(&desk, K1, number);
+        let cut = answer_cut_in_a_call(&[text("I look.")], used);
+        home.answer_request(number, &cut.replace("max_tokens", "pause_turn"));
+        if !has_kept {
+            number += 1;
+            let write_up = home.wait_for_request(&desk, K1, number);
+            assert_eq!(write_up["tool_choice"], json!({"type": "none"}));
+            assert_eq!(write_up["messages"][1]["content"], json!([text("I look.")]));
+            let blocks = [text("A tower, so far.")];
+            home.answer_request(number, &answer("end_turn", &blocks, LITTLE));
+        }
+        let job = home.wait_for_end(&desk, K1);
+        let page = job["page"].as_str().unwrap_or_default();
+        assert!(page.starts_with("A tower, so far."), "{job}");
+        assert!(page.contains(EARLY), "{job}");
+        assert_eq!(home.requests(), 2);
+    }
+}
+
 #[test]
 fn a_service_that_fails_during_a_request_leaves_its_reservation() {
     let home = Home::new(programs()).with_provider();
