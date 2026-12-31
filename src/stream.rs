@@ -128,8 +128,9 @@ pub fn plain_name(name: &Value) -> &'static str {
 #[derive(Default)]
 struct Reading {
     blocks: Vec<Block>,
-    /// The input of a call comes in pieces of JSON text.
-    inputs: Vec<String>,
+    /// The input of a call comes in pieces of JSON text. `None` once the block
+    /// has ended: nothing more may come for it.
+    inputs: Vec<Option<String>>,
     stop_reason: String,
     input: Option<u64>,
     cache_write: Option<u64>,
@@ -157,23 +158,26 @@ impl Reading {
                 // Until its end has come.
                 block.is_cut = block.is_call();
                 self.blocks.push(block);
-                self.inputs.push(String::new());
+                self.inputs.push(Some(String::new()));
             }
             "content_block_delta" => {
                 let at = self.index(&event)?;
                 let delta = event["delta"].take();
-                if !add(&mut self.blocks[at].json, &mut self.inputs[at], delta) {
+                let input = self.inputs[at]
+                    .as_mut()
+                    .ok_or("its answer cannot be read")?;
+                if !add(&mut self.blocks[at].json, input, delta) {
                     self.blocks[at].is_whole = false;
                 }
             }
             "content_block_stop" => {
                 let at = self.index(&event)?;
                 let block = &mut self.blocks[at];
-                let input = &self.inputs[at];
+                let input = self.inputs[at].take().ok_or("its answer cannot be read")?;
                 if block.is_call() {
                     block.is_cut = false;
                     if !input.is_empty() {
-                        match serde_json::from_str(input) {
+                        match serde_json::from_str(&input) {
                             Ok(input) => block.json["input"] = input,
                             Err(_) => block.is_cut = true,
                         }
