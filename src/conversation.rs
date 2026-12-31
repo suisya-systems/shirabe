@@ -203,7 +203,8 @@ impl Conversation<'_> {
             };
             self.last = Some(Last {
                 blocks: answer.blocks,
-                has_ended,
+                // Also after `max_tokens`: only a paused turn goes on.
+                has_ended: has_text_to_end_with,
             });
         }
     }
