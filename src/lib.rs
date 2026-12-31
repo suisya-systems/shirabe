@@ -1,5 +1,5 @@
-//! shirabe takes one question at a time and says what became of it. The design
-//! is in `docs/design.md`.
+//! shirabe takes one question of each kind at a time and says what became of it.
+//! The design is in `docs/design.md`.
 
 mod amount;
 mod args;
@@ -14,6 +14,7 @@ mod page;
 mod service;
 mod settings;
 mod stream;
+mod talk;
 
 use std::env;
 use std::ffi::c_int;
@@ -30,6 +31,7 @@ pub use job::Reason;
 pub use key::Key;
 pub use lookup::{LookUp, Order, Purse, Stop};
 pub use service::Pace;
+pub use talk::{Reply, Talk, TalkOrder};
 
 use args::Command;
 use commands::Stopped;
@@ -41,8 +43,8 @@ const MALFORMED: u8 = 2;
 /// The service files tell systemd and launchd not to start it again after this.
 const MEND_FIRST: u8 = 78;
 
-/// The whole program, but for its look-up.
-pub fn main(look_up: impl LookUp, pace: impl FnOnce() -> Pace) -> ExitCode {
+/// The whole program, but for what asks the provider.
+pub fn main(asks: impl LookUp + Talk, pace: impl FnOnce() -> Pace) -> ExitCode {
     // Before anything is read: a dump of the memory would keep a text of a job
     // outside the folder, where `forget` cannot reach it.
     if let Err(error) = forbid_dumps() {
@@ -50,7 +52,7 @@ pub fn main(look_up: impl LookUp, pace: impl FnOnce() -> Pace) -> ExitCode {
         return ExitCode::from(FAILED);
     }
     let stopped = match args::parse(env::args_os().skip(1)) {
-        Ok(Command::Serve) => return serve(look_up, pace()),
+        Ok(Command::Serve) => return serve(asks, pace()),
         Ok(command) => commands::run(command).and_then(|line| commands::print(&line)),
         Err(malformed) => Err(Stopped::Malformed(malformed)),
     };
@@ -67,9 +69,12 @@ pub fn main(look_up: impl LookUp, pace: impl FnOnce() -> Pace) -> ExitCode {
     }
 }
 
-fn serve(look_up: impl LookUp, pace: Pace) -> ExitCode {
+fn serve(asks: impl LookUp + Talk, pace: Pace) -> ExitCode {
     let end = match folder::home() {
-        Ok(home) => service::serve(&home, Arc::new(look_up), pace),
+        Ok(home) => {
+            let asks = Arc::new(asks);
+            service::serve(&home, asks.clone(), asks, pace)
+        }
         Err(trouble) => End::Trouble(trouble),
     };
     match end {

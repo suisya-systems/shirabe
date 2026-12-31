@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::amount::Amount;
+use crate::talk::Reply;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +28,26 @@ pub enum Reason {
     Interrupted,
     NoAnswer,
     Error,
+    /// The model asked for a tool that it was not offered.
+    Tool,
+    /// The month's amount for the talk.
+    Month,
+}
+
+/// What a job is. Each kind has a place of its own, so one of each may be at
+/// work. A look-up is not named in its file nor in an answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    LookUp,
+    Talk,
+}
+
+impl Kind {
+    fn is_look_up(&self) -> bool {
+        *self == Kind::LookUp
+    }
 }
 
 /// The limits an `ask` gives a job.
@@ -35,11 +56,18 @@ pub struct Limits {
     pub minutes: u64,
     pub cost: Amount,
     pub currency: String,
-    pub wait_hours: u64,
+    /// Of a look-up alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_hours: Option<u64>,
+    /// Of a talk question alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub characters: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default, skip_serializing_if = "Kind::is_look_up")]
+    pub kind: Kind,
     pub state: State,
     pub taken: bool,
     pub answered: Option<String>,
@@ -50,19 +78,29 @@ pub struct Job {
     /// The most that the request under way may cost. In no answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserved: Option<Amount>,
+    /// The month that the cost of a talk question counts in, and its currency.
+    /// They are there once it was begun, and they stay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month_currency: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
+    /// In place of a page, for a talk question.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Reply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
 }
 
 impl Job {
-    pub fn asked(limits: Limits, request: String) -> Job {
+    pub fn asked(kind: Kind, limits: Limits, request: String) -> Job {
         Job {
+            kind,
             state: State::Waiting,
             taken: true,
             answered: None,
@@ -70,9 +108,12 @@ impl Job {
             cost: Amount::ZERO,
             cost_final: false,
             reserved: None,
+            month: None,
+            month_currency: None,
             limits: Some(limits),
             request: Some(request),
             page: None,
+            reply: None,
             reason: None,
         }
     }
@@ -80,6 +121,7 @@ impl Job {
     /// A key closed before any job came with it.
     pub fn closed(state: State) -> Job {
         Job {
+            kind: Kind::LookUp,
             state,
             taken: false,
             answered: None,
@@ -87,9 +129,12 @@ impl Job {
             cost: Amount::ZERO,
             cost_final: true,
             reserved: None,
+            month: None,
+            month_currency: None,
             limits: None,
             request: None,
             page: None,
+            reply: None,
             reason: None,
         }
     }
@@ -106,17 +151,26 @@ impl Job {
     pub fn is_whole(&self) -> bool {
         match self.state {
             State::Waiting | State::Working | State::Question => {
-                self.taken && self.limits.is_some() && self.request.is_some()
+                let has_limits = self.limits.as_ref().is_some_and(|limits| match self.kind {
+                    Kind::LookUp => limits.wait_hours.is_some(),
+                    Kind::Talk => limits.characters.is_some(),
+                });
+                self.taken && has_limits && self.request.is_some()
             }
-            State::Done => self.page.is_some(),
+            State::Done => match self.kind {
+                Kind::LookUp => self.page.is_some(),
+                Kind::Talk => self.reply.is_some(),
+            },
             State::Failed => self.reason.is_some(),
             State::Cancelled | State::Forgotten => true,
             State::None => false,
         }
     }
 
-    pub fn is_same_ask(&self, limits: &Limits, request: &str) -> bool {
-        self.limits.as_ref() == Some(limits) && self.request.as_deref() == Some(request)
+    pub fn is_same_ask(&self, kind: Kind, limits: &Limits, request: &str) -> bool {
+        self.kind == kind
+            && self.limits.as_ref() == Some(limits)
+            && self.request.as_deref() == Some(request)
     }
 
     pub fn fail(&mut self, reason: Reason) {
@@ -139,6 +193,7 @@ impl Job {
         self.limits = None;
         self.request = None;
         self.page = None;
+        self.reply = None;
         self.reason = None;
     }
 
@@ -168,6 +223,8 @@ impl Job {
 /// `job` in an answer.
 #[derive(Serialize)]
 pub struct View {
+    #[serde(skip_serializing_if = "Kind::is_look_up")]
+    kind: Kind,
     state: State,
     taken: bool,
     answered: Option<String>,
@@ -177,6 +234,8 @@ pub struct View {
     runner_seen_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     page: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<Reply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<Reason>,
 }
@@ -188,6 +247,7 @@ impl View {
             ..Job::closed(State::None)
         });
         View {
+            kind: job.kind,
             state: job.state,
             taken: job.taken,
             answered: job.answered,
@@ -196,6 +256,7 @@ impl View {
             cost_final: job.cost_final,
             runner_seen_at,
             page: job.page,
+            reply: job.reply,
             reason: job.reason,
         }
     }

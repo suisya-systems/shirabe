@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::amount::Amount;
 use crate::job::{Limits, Reason};
 use crate::settings::Asking;
+use crate::talk::Reply;
 
 pub trait LookUp: Send + Sync + 'static {
     /// Looks into one request and returns the page, or why there is none. What
@@ -41,7 +42,13 @@ pub(crate) enum News {
     GiveBack,
     /// What the request really cost.
     Settle(Amount),
-    End(Result<String, Reason>, Instant),
+    End(Result<Found, Reason>, Instant),
+}
+
+/// What a job brought.
+pub(crate) enum Found {
+    Page(String),
+    Reply(Reply),
 }
 
 pub(crate) struct Reservation {
@@ -57,10 +64,19 @@ pub(crate) enum Word {
     /// It is on disk: the request may be sent.
     Granted,
     Late,
-    /// It does not fit in what is left of the job's cost.
-    TooMuch,
+    /// It does not fit in what is left.
+    TooMuch(Short),
     /// The job has ended.
     Over,
+}
+
+/// Of what there is too little left: at least one of the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Short {
+    /// The job's own cost.
+    pub cost: bool,
+    /// The month's amount for the talk.
+    pub month: bool,
 }
 
 /// How a look-up tells the service what it costs.

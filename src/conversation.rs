@@ -64,6 +64,100 @@ impl Provider {
             }
         }
     }
+
+    /// Opens the way for one job. `who` is what the log calls it.
+    pub(crate) fn way<'a>(
+        &self,
+        who: &'static str,
+        folder: &Path,
+        purse: &'a Purse,
+        stop: &'a Stop,
+        ends: Instant,
+    ) -> Result<Way<'a>, Reason> {
+        let key = self.key(folder).map_err(|why| {
+            eprintln!("shirabe: {why}: no request is sent");
+            Reason::Error
+        })?;
+        Ok(Way {
+            who,
+            connection: self.line.open(stop),
+            key,
+            purse,
+            stop,
+            ends,
+        })
+    }
+}
+
+/// One job's way to the provider.
+pub(crate) struct Way<'a> {
+    who: &'static str,
+    connection: Box<dyn Connection>,
+    key: Key,
+    pub purse: &'a Purse,
+    stop: &'a Stop,
+    ends: Instant,
+}
+
+impl Way<'_> {
+    /// Reserves for a request that must be sent before `until`.
+    pub fn reserve(&self, amount: Amount, until: Instant) -> Word {
+        let word = self.purse.reserve(amount, until);
+        // The word may have been long in coming.
+        if word == Word::Granted && Instant::now() >= until {
+            self.purse.tell(News::GiveBack);
+            return Word::Late;
+        }
+        word
+    }
+
+    pub fn failed(&self, why: &str) -> Reason {
+        eprintln!("shirabe: {} failed at the provider: {why}", self.who);
+        Reason::Error
+    }
+
+    /// Sends one request. What comes of it without an answer is settled here.
+    pub fn exchange(&self, body: &str) -> Result<Answer, Reason> {
+        let sent = self.connection.send(body, &self.key, self.ends);
+        let no = |why: &str| {
+            let left = self.ends.saturating_duration_since(Instant::now());
+            if left < NEARLY {
+                Reason::Time
+            } else if self.stop.wait(Duration::ZERO) {
+                // The service has ended the job and says why itself.
+                Reason::Error
+            } else {
+                self.failed(why)
+            }
+        };
+        match sent {
+            Sent::Not => {
+                self.purse.tell(News::Settle(Amount::ZERO));
+                Err(no("it cannot be reached"))
+            }
+            // Its reservation stands, here and wherever nothing is settled.
+            Sent::Broken => Err(no("the connection was broken off")),
+            Sent::Answered { status: 200, body } => {
+                stream::read(body).map_err(|why| no(&format!("a broken answer: {why}")))
+            }
+            Sent::Answered { status, body } => {
+                if (400..500).contains(&status) {
+                    self.purse.tell(News::Settle(Amount::ZERO));
+                }
+                let mut text = Vec::new();
+                // What cannot be read is no known error.
+                let _ = body.take(MOST_OF_ERROR).read_to_end(&mut text);
+                let error: Value = serde_json::from_slice(&text).unwrap_or_default();
+                let error = &error["error"];
+                if is_spend_limit(status, error) {
+                    eprintln!("shirabe: the provider's spend limit is reached (HTTP {status})");
+                    return Err(Reason::ProviderLimit);
+                }
+                let kind = stream::plain_name(&error["type"]);
+                Err(no(&format!("HTTP {status}, {kind}")))
+            }
+        }
+    }
 }
 
 impl Default for Provider {
@@ -74,16 +168,9 @@ impl Default for Provider {
 
 impl LookUp for Provider {
     fn look_up(&self, order: &Order, purse: &Purse, stop: &Stop) -> Result<String, Reason> {
-        let key = self.key(&order.folder).map_err(|why| {
-            eprintln!("shirabe: {why}: no request is sent");
-            Reason::Error
-        })?;
         Conversation {
             order,
-            purse,
-            stop,
-            key,
-            connection: self.line.open(stop),
+            way: self.way("the look-up", &order.folder, purse, stop, order.ends)?,
             messages: vec![user(&order.request)],
             last: None,
             size: None,
@@ -127,10 +214,7 @@ enum No {
 
 struct Conversation<'a> {
     order: &'a Order,
-    purse: &'a Purse,
-    stop: &'a Stop,
-    key: Key,
-    connection: Box<dyn Connection>,
+    way: Way<'a>,
     /// As they were sent, but for the cache marker.
     messages: Vec<Value>,
     /// The newest answer, not yet in `messages`, and what is said after it.
@@ -142,10 +226,10 @@ struct Conversation<'a> {
     kept: Option<Draft>,
 }
 
-struct Last {
-    blocks: Vec<Block>,
+pub(crate) struct Last {
+    pub blocks: Vec<Block>,
     /// Whether its turn has ended, so that a user message must follow.
-    has_ended: bool,
+    pub has_ended: bool,
 }
 
 impl Conversation<'_> {
@@ -177,14 +261,14 @@ impl Conversation<'_> {
             if let Kind::WriteUp { is_early } = kind {
                 return match draft {
                     draft if has_text_to_end_with && draft.has_text() => Ok(page(&draft, is_early)),
-                    _ => Err(failed("it wrote no page")),
+                    _ => Err(self.way.failed("it wrote no page")),
                 };
             }
             if answer.usage.is_none() {
                 return if has_text_to_end_with && draft.has_text() {
                     Ok(page(&draft, false))
                 } else {
-                    Err(failed("its answer says not what it used"))
+                    Err(self.way.failed("its answer says not what it used"))
                 };
             }
             kind = if has_ended && answer.blocks.iter().any(is_refused) {
@@ -199,7 +283,7 @@ impl Conversation<'_> {
             } else if answer.stop_reason == "pause_turn" {
                 Kind::Search
             } else {
-                return Err(failed("it gave no answer"));
+                return Err(self.way.failed("it gave no answer"));
             };
             self.last = Some(Last {
                 blocks: answer.blocks,
@@ -237,26 +321,21 @@ impl Conversation<'_> {
         } else {
             self.order.ends
         };
-        match self.purse.reserve(reserved, until) {
+        match self.way.reserve(reserved, until) {
             Word::Granted => {}
             Word::Late => return Err(No::Late),
-            Word::TooMuch => return Err(No::TooMuch),
+            Word::TooMuch(_) => return Err(No::TooMuch),
             Word::Over => return Err(No::Failed(Reason::Error)),
-        }
-        // The word may have been long in coming.
-        if Instant::now() >= until {
-            self.purse.tell(News::GiveBack);
-            return Err(No::Late);
         }
         self.messages = messages;
         self.last = None;
 
-        let answer = self.exchange(&body)?;
+        let answer = self.way.exchange(&body).map_err(No::Failed)?;
         let cost = match &answer.usage {
             Some(usage) => cost(&asking.prices, usage),
             None => reserved,
         };
-        self.purse.tell(News::Settle(cost));
+        self.way.purse.tell(News::Settle(cost));
         self.spent = self.spent.plus(cost);
         if self.spent > self.order.limits.cost {
             return Err(No::Failed(Reason::Cost));
@@ -298,7 +377,6 @@ impl Conversation<'_> {
     /// The conversation for the next request, and how many bytes of it are new
     /// since the newest answer.
     fn messages_for(&self, kind: Kind) -> Result<(Vec<Value>, usize), No> {
-        let mut messages = self.messages.clone();
         let text = match kind {
             Kind::WriteUp { .. } => Some(WRITE_UP),
             Kind::Search if self.last.as_ref().is_some_and(|last| last.has_ended) => {
@@ -306,88 +384,17 @@ impl Conversation<'_> {
             }
             Kind::First | Kind::Search => None,
         };
-        if let Some(last) = &self.last {
-            let mut turn = vec![last.blocks.clone()];
-            if text.is_some() {
-                // Its turn may have begun with answers that were paused.
-                while let Some(paused) = messages.pop_if(|it| it["role"] == "assistant") {
-                    turn.insert(0, blocks_of(paused));
-                }
-                turn = closed(&turn);
-            }
-            let can_be_sent = |block: &Block| block.is_whole && !block.is_cut;
-            if !turn.iter().flatten().all(can_be_sent) {
-                return Err(No::Failed(failed("it sent what cannot be sent back")));
-            }
-            for blocks in turn.into_iter().filter(|blocks| !blocks.is_empty()) {
-                let content: Vec<_> = blocks.into_iter().map(|block| block.json).collect();
-                messages.push(json!({"role": "assistant", "content": content}));
-            }
-        }
-        let mut added = 0;
-        if let Some(text) = text {
-            let message = user(text);
-            added = message.to_string().len();
-            messages.push(message);
-        }
+        let messages = continued(&self.messages, self.last.as_ref(), text)
+            .ok_or_else(|| No::Failed(self.way.failed(NOT_TO_SEND)))?;
+        let added = text.map_or(0, |text| user(text).to_string().len());
         Ok((messages, added))
-    }
-
-    fn exchange(&self, body: &str) -> Result<Answer, No> {
-        let sent = self.connection.send(body, &self.key, self.order.ends);
-        let no = |why: &str| {
-            let left = self.order.ends.saturating_duration_since(Instant::now());
-            No::Failed(if left < NEARLY {
-                Reason::Time
-            } else if self.stop.wait(Duration::ZERO) {
-                // The service has ended the job and says why itself.
-                Reason::Error
-            } else {
-                failed(why)
-            })
-        };
-        match sent {
-            Sent::Not => {
-                self.purse.tell(News::Settle(Amount::ZERO));
-                Err(no("it cannot be reached"))
-            }
-            // Its reservation stands, here and wherever nothing is settled.
-            Sent::Broken => Err(no("the connection was broken off")),
-            Sent::Answered { status: 200, body } => {
-                stream::read(body).map_err(|why| no(&format!("a broken answer: {why}")))
-            }
-            Sent::Answered { status, body } => {
-                if (400..500).contains(&status) {
-                    self.purse.tell(News::Settle(Amount::ZERO));
-                }
-                let mut text = Vec::new();
-                // What cannot be read is no known error.
-                let _ = body.take(MOST_OF_ERROR).read_to_end(&mut text);
-                let error: Value = serde_json::from_slice(&text).unwrap_or_default();
-                let error = &error["error"];
-                if is_spend_limit(status, error) {
-                    eprintln!("shirabe: the provider's spend limit is reached (HTTP {status})");
-                    return Err(No::Failed(Reason::ProviderLimit));
-                }
-                let kind = stream::plain_name(&error["type"]);
-                Err(no(&format!("HTTP {status}, {kind}")))
-            }
-        }
     }
 
     /// The text after the last use of a tool.
     fn draft(&self, answer: &Answer) -> Draft {
         let blocks = &answer.blocks;
-        let after = blocks
-            .iter()
-            .rposition(|block| block.is_call() || block.is_result())
-            .map_or(0, |at| at + 1);
         Draft {
-            texts: blocks[after..]
-                .iter()
-                .filter(|block| block.kind() == "text")
-                .map(|block| block.json.clone())
-                .collect(),
+            texts: last_texts(blocks),
             // A citation names a page by its place among those in the
             // conversation, so one that was left out does not count.
             fetched: self
@@ -405,25 +412,70 @@ impl Conversation<'_> {
 
 impl Draft {
     fn has_text(&self) -> bool {
-        self.texts
-            .iter()
-            .filter_map(|block| block["text"].as_str())
-            .any(|text| !text.trim().is_empty())
+        is_any_text(&self.texts)
     }
 }
 
-fn failed(why: &str) -> Reason {
-    eprintln!("shirabe: the look-up failed at the provider: {why}");
-    Reason::Error
+/// Whether these blocks of text hold more than spaces.
+pub(crate) fn is_any_text(texts: &[Value]) -> bool {
+    texts
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .any(|text| !text.trim().is_empty())
 }
 
-fn user(text: &str) -> Value {
+/// The blocks of text after the last use of a tool.
+pub(crate) fn last_texts(blocks: &[Block]) -> Vec<Value> {
+    let after = blocks
+        .iter()
+        .rposition(|block| block.is_call() || block.is_result())
+        .map_or(0, |at| at + 1);
+    blocks[after..]
+        .iter()
+        .filter(|block| block.kind() == "text")
+        .map(|block| block.json.clone())
+        .collect()
+}
+
+pub(crate) const NOT_TO_SEND: &str = "it sent what cannot be sent back";
+
+/// The messages with the newest answer, and with this text of the user after
+/// it. `None` when the answer holds what cannot be sent back.
+pub(crate) fn continued(
+    messages: &[Value],
+    last: Option<&Last>,
+    text: Option<&str>,
+) -> Option<Vec<Value>> {
+    let mut messages = messages.to_vec();
+    if let Some(last) = last {
+        let mut turn = vec![last.blocks.clone()];
+        if text.is_some() {
+            // Its turn may have begun with answers that were paused.
+            while let Some(paused) = messages.pop_if(|it| it["role"] == "assistant") {
+                turn.insert(0, blocks_of(paused));
+            }
+            turn = closed(&turn);
+        }
+        let can_be_sent = |block: &Block| block.is_whole && !block.is_cut;
+        if !turn.iter().flatten().all(can_be_sent) {
+            return None;
+        }
+        for blocks in turn.into_iter().filter(|blocks| !blocks.is_empty()) {
+            let content: Vec<_> = blocks.into_iter().map(|block| block.json).collect();
+            messages.push(json!({"role": "assistant", "content": content}));
+        }
+    }
+    messages.extend(text.map(user));
+    Some(messages)
+}
+
+pub(crate) fn user(text: &str) -> Value {
     json!({"role": "user", "content": [{"type": "text", "text": text}]})
 }
 
-fn body(asking: &Asking, messages: &[Value], kind: Kind) -> Value {
+/// With this the provider also caches each result before it reads on.
+pub(crate) fn with_cache_marker(messages: &[Value]) -> Vec<Value> {
     let mut messages = messages.to_vec();
-    // With this the provider also caches each result before it reads on.
     if let Some(content) = messages
         .iter_mut()
         .rev()
@@ -433,6 +485,11 @@ fn body(asking: &Asking, messages: &[Value], kind: Kind) -> Value {
     {
         content["cache_control"] = json!({"type": "ephemeral"});
     }
+    messages
+}
+
+fn body(asking: &Asking, messages: &[Value], kind: Kind) -> Value {
+    let messages = with_cache_marker(messages);
     // These two forms of the tools, since the later ones let the model write
     // code that runs at the provider.
     let mut body = json!({
@@ -559,7 +616,7 @@ fn amount(sum: Option<u128>) -> Amount {
     Amount::from_millionths(sum.map(|sum| sum.div_ceil(TO_MILLIONTHS)))
 }
 
-fn cost(prices: &Prices, usage: &Usage) -> Amount {
+pub(crate) fn cost(prices: &Prices, usage: &Usage) -> Amount {
     let parts = [
         times(usage.input.into(), prices.input),
         times(usage.cache_write.into(), prices.cache_write),
@@ -580,21 +637,40 @@ fn dearest(prices: &Prices) -> Amount {
 }
 
 fn for_write_up(asking: &Asking, size: u128) -> Amount {
-    let prices = &asking.prices;
+    for_one_run(&asking.prices, size, asking.answer_tokens)
+}
+
+/// The most that it costs to read this once and to write one answer.
+pub(crate) fn for_one_run(prices: &Prices, size: u128, answer_tokens: u64) -> Amount {
     amount((|| {
-        times(size, dearest(prices))?
-            .checked_add(times(asking.answer_tokens.into(), prices.output)?)
+        times(size, dearest(prices))?.checked_add(times(answer_tokens.into(), prices.output)?)
     })())
+}
+
+fn for_search(asking: &Asking, size: u128) -> Amount {
+    let brings = Brings {
+        searches: asking.request_searches,
+        fetches: asking.request_fetches,
+        tokens: asking.page_tokens,
+    };
+    for_runs(&asking.prices, size, asking.answer_tokens, brings)
+}
+
+/// The results that one request may bring.
+pub(crate) struct Brings {
+    pub searches: u64,
+    pub fetches: u64,
+    /// In each.
+    pub tokens: u64,
 }
 
 /// The model is asked once at first, once after each result, and once more
 /// after a call that was refused. Each time it reads all that was there before
 /// and may write as much as one answer may have.
-fn for_search(asking: &Asking, size: u128) -> Amount {
-    let prices = &asking.prices;
-    let results = u128::from(asking.request_searches) + u128::from(asking.request_fetches);
-    let page = u128::from(asking.page_tokens);
-    let answer = u128::from(asking.answer_tokens);
+pub(crate) fn for_runs(prices: &Prices, size: u128, answer_tokens: u64, brings: Brings) -> Amount {
+    let results = u128::from(brings.searches) + u128::from(brings.fetches);
+    let page = u128::from(brings.tokens);
+    let answer = u128::from(answer_tokens);
     let times_asked = results + 2;
     // 1 + 2 + ... + it. The counts are sums of two numbers of 32 bits.
     let up_to = |it: u128| it * (it + 1) / 2;
@@ -604,7 +680,7 @@ fn for_search(asking: &Asking, size: u128) -> Amount {
             .checked_add(answer.checked_mul(up_to(times_asked - 1))?)?
             .checked_add(page.checked_mul(up_to(results) + results)?)?;
         let written = times_asked.checked_mul(answer)?;
-        let searches = u128::from(asking.request_searches) * SEARCH;
+        let searches = u128::from(brings.searches) * SEARCH;
         times(read, dearest(prices))?
             .checked_add(times(written, prices.output)?)?
             .checked_add(times(searches, prices.search)?)

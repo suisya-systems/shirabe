@@ -164,11 +164,7 @@ fn source(citation: &Value, fetched: &[String]) -> String {
         .as_str()
         .or_else(|| citation["document_title"].as_str())
         .unwrap_or_default();
-    let title: String = title
-        .chars()
-        .map(|it| if is_unprintable(it) { ' ' } else { it })
-        .collect();
-    let title = beginning(title.trim(), MOST_FOR_TITLE).trim_end();
+    let title = shown_title(title);
     let address = citation["url"].as_str().or_else(|| {
         let at = usize::try_from(citation["document_index"].as_u64()?).ok()?;
         fetched.get(at).map(String::as_str)
@@ -180,6 +176,31 @@ fn source(citation: &Value, fetched: &[String]) -> String {
         address
     } else {
         format!("{title} {address}")
+    }
+}
+
+pub fn shown_title(title: &str) -> String {
+    let title: String = title
+        .chars()
+        .map(|it| if is_unprintable(it) { ' ' } else { it })
+        .collect();
+    beginning(title.trim(), MOST_FOR_TITLE).trim_end().into()
+}
+
+/// The address for a field of its own, and whether it was cut to its scheme and
+/// host for its length. `None` when it cannot lead to a web page.
+pub fn web_address(address: &str) -> Option<(String, bool)> {
+    let (scheme, rest) = address.split_once("://")?;
+    shown(address)?;
+    let site = rest.split(['/', '?', '#', '\\']).next()?;
+    let site = site.rsplit('@').next()?;
+    if site.split(':').next()?.is_empty() {
+        return None;
+    }
+    if length(address) <= MOST_FOR_ADDRESS {
+        Some((address.into(), false))
+    } else {
+        Some((format!("{scheme}://{site}"), true))
     }
 }
 
@@ -214,11 +235,11 @@ fn is_unprintable(it: char) -> bool {
         || matches!(it, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn length(text: &str) -> usize {
+pub fn length(text: &str) -> usize {
     text.chars().count()
 }
 
-fn beginning(text: &str, most: usize) -> &str {
+pub fn beginning(text: &str, most: usize) -> &str {
     match text.char_indices().nth(most) {
         Some((end, _)) => &text[..end],
         None => text,

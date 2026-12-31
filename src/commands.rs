@@ -6,8 +6,9 @@ use serde::Serialize;
 
 use crate::args::{Command, Malformed};
 use crate::folder::{self, Folder, Record, Trouble};
-use crate::job::{Job, Limits, State, View};
-use crate::settings::{self, Ceilings};
+use crate::job::{Job, Kind, Limits, State, View};
+use crate::settings::{self, Ceilings, Fault, TalkCeilings};
+use crate::talk::Question;
 
 const INTERFACE: u32 = 1;
 
@@ -36,8 +37,17 @@ struct Answer<'a> {
 #[serde(rename_all = "snake_case")]
 enum Said {
     Most(Ceilings),
+    Talk(TalkIs),
     Job(View),
     Refused(Refusal),
+}
+
+/// Whether the talk is on: its ceilings, or why it is off.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum TalkIs {
+    On(TalkCeilings),
+    Off { off: Vec<Fault> },
 }
 
 /// Said only where the call took nothing.
@@ -49,6 +59,8 @@ enum Refusal {
     Key,
     Question,
     Desk,
+    /// The settings turn the talk off.
+    Off,
 }
 
 /// Runs one command and returns the line to print.
@@ -62,11 +74,21 @@ pub fn run(command: Command) -> Result<String, Stopped> {
     let (mut folder, mut record) = open()?;
     let said = match command {
         Command::Serve => return Err(Stopped::Failed("the service is no command".into())),
-        Command::Who => Said::Most(ceilings(&record)?.clone()),
+        Command::Who { kind: Kind::LookUp } => Said::Most(ceilings(&record)?.clone()),
+        Command::Who { kind: Kind::Talk } => {
+            ceilings(&record)?;
+            Said::Talk(match talk(&record)? {
+                Ok(ceilings) => TalkIs::On(ceilings.clone()),
+                Err(faults) => TalkIs::Off {
+                    off: faults.clone(),
+                },
+            })
+        }
         Command::Ask {
             desk,
             folder: asked_folder,
             key,
+            kind,
             limits,
         } => {
             let is_here = |folder: &Folder, record: &Record| {
@@ -74,39 +96,43 @@ pub fn run(command: Command) -> Result<String, Stopped> {
             };
             if !is_here(&folder, &record) {
                 Said::Refused(Refusal::Desk)
-            } else if !ceilings(&record)?.allow(&limits) {
-                Said::Refused(Refusal::Limit)
+            } else if let Some(refusal) = refusal(&record, kind, &limits)? {
+                Said::Refused(refusal)
             } else {
                 let request = text_on_stdin()?;
-                let lock = folder.lock()?;
-                // The caller may have been slow: look at everything again.
-                let (now, now_record) = open()?;
-                let is_still_here = is_here(&now, &now_record);
-                record = now_record;
-                if !is_still_here {
-                    drop(lock);
-                    // The answer names the desk that is there now.
-                    folder = now;
-                    Said::Refused(Refusal::Desk)
+                if hands_in_too_much(kind, &limits, &request)? {
+                    Said::Refused(Refusal::Limit)
                 } else {
-                    match folder.job(&key)? {
-                        Some(job) if job.is_same_ask(&limits, &request) => {
-                            lock.keep_jobs()?;
-                            view(&folder, job)?
-                        }
-                        Some(_) => Said::Refused(Refusal::Key),
-                        None => match may_begin(&folder, &record, &limits)? {
-                            Some(refusal) => Said::Refused(refusal),
-                            None => {
-                                // In this order: a job that the pointer does not
-                                // name would never be seen by the service.
-                                record.newest = Some(key.clone());
-                                lock.write_record(&record)?;
-                                let job = Job::asked(limits, request);
-                                lock.write_job(&key, &job)?;
+                    let lock = folder.lock()?;
+                    // The caller may have been slow: look at everything again.
+                    let (now, now_record) = open()?;
+                    let is_still_here = is_here(&now, &now_record);
+                    record = now_record;
+                    if !is_still_here {
+                        drop(lock);
+                        // The answer names the desk that is there now.
+                        folder = now;
+                        Said::Refused(Refusal::Desk)
+                    } else {
+                        match folder.job(&key)? {
+                            Some(job) if job.is_same_ask(kind, &limits, &request) => {
+                                lock.keep_jobs()?;
                                 view(&folder, job)?
                             }
-                        },
+                            Some(_) => Said::Refused(Refusal::Key),
+                            None => match may_begin(&folder, &record, kind, &limits)? {
+                                Some(refusal) => Said::Refused(refusal),
+                                None => {
+                                    // In this order: a job that the pointer does
+                                    // not name would never be seen by the service.
+                                    record.set_newest(kind, key.clone());
+                                    lock.write_record(&record)?;
+                                    let job = Job::asked(kind, limits, request);
+                                    lock.write_job(&key, &job)?;
+                                    view(&folder, job)?
+                                }
+                            },
+                        }
                     }
                 }
             }
@@ -166,25 +192,59 @@ fn ceilings(record: &Record) -> Result<&Ceilings, Stopped> {
         .map_err(|faults| Stopped::Failed(settings::list(faults)))
 }
 
+fn talk(record: &Record) -> Result<&Result<TalkCeilings, Vec<Fault>>, Stopped> {
+    record.talk.as_ref().ok_or_else(|| {
+        Stopped::Failed("the service has not been started since the talk was added".into())
+    })
+}
+
+/// Whether the settings in force stand against a job of this kind.
+fn refusal(record: &Record, kind: Kind, limits: &Limits) -> Result<Option<Refusal>, Stopped> {
+    let most = ceilings(record)?;
+    let is_within = match kind {
+        Kind::LookUp => most.allow(limits),
+        Kind::Talk => match talk(record)? {
+            Ok(most) => most.allow(limits),
+            Err(_) => return Ok(Some(Refusal::Off)),
+        },
+    };
+    Ok((!is_within).then_some(Refusal::Limit))
+}
+
+/// Whether the texts of a talk question are longer than its limit.
+fn hands_in_too_much(kind: Kind, limits: &Limits, request: &str) -> Result<bool, Stopped> {
+    if kind == Kind::LookUp {
+        return Ok(false);
+    }
+    let question = Question::parse(request).ok_or_else(|| {
+        Stopped::Malformed("the text on stdin is not a question in the form that is asked".into())
+    })?;
+    Ok(limits
+        .characters
+        .is_none_or(|most| question.characters() > most))
+}
+
 /// Whether a job that is not in the record may be written now.
 fn may_begin(
     folder: &Folder,
     record: &Record,
+    kind: Kind,
     limits: &Limits,
 ) -> Result<Option<Refusal>, Stopped> {
-    if !ceilings(record)?.allow(limits) {
-        return Ok(Some(Refusal::Limit));
+    if let Some(refusal) = refusal(record, kind, limits)? {
+        return Ok(Some(refusal));
     }
-    let newest = match &record.newest {
+    let is_under_way = |job: &Job| job.kind == kind && !job.has_ended();
+    let newest = match record.newest(kind) {
         Some(newest) => folder.job(newest)?,
         None => None,
     };
-    if newest.is_some_and(|job| !job.has_ended()) {
+    if newest.as_ref().is_some_and(is_under_way) {
         return Ok(Some(Refusal::Busy));
     }
     // The pointer may be wrong, as in a record put back from an older copy.
     for key in folder.keys()? {
-        if matches!(folder.job(&key), Ok(Some(job)) if !job.has_ended()) {
+        if matches!(folder.job(&key), Ok(Some(job)) if is_under_way(&job)) {
             return Ok(Some(Refusal::Busy));
         }
     }

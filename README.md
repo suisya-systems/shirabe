@@ -1,7 +1,7 @@
 # shirabe
 Looks into one question and returns one page with its sources
 
-shirabe is a small resident program for Linux and macOS. It takes one job at a time from one caller, a program of the same person on the same machine, which runs shirabe's command. It asks a Claude model over Anthropic's API, which searches the web and fetches pages, keeps the job and says what became of it. It opens no port.
+shirabe is a small resident program for Linux and macOS. It takes one job at a time from one caller, a program of the same person on the same machine, which runs shirabe's command. It asks a Claude model over Anthropic's API, which searches the web and fetches pages, keeps the job and says what became of it. It opens no port. A second kind of job, a short question of a talk, can run beside a look-up; it is [off for now](#the-talk).
 
 Each look-up costs money, and what is asked leaves the machine: read [What leaves the machine](#what-leaves-the-machine) and [What it costs](#what-it-costs) first. How it all works is in [docs/design.md](docs/design.md).
 
@@ -110,6 +110,43 @@ Before each request shirabe works out the most it may cost, writes that down, an
 - A request that was cut off, by `cancel`, by the time limit or by a restart, counts with all that was reserved for it, since nobody can say what it really cost.
 - A request that is under way when `wind_down_percent` is reached runs on; only the next one no longer searches.
 
+## The talk
+
+> **Do not put `talk.toml` in place yet.** Wait until Issue 10, a process of its own for the talk, has landed and you have decided on a key and an amount for the talk. Nothing in the program holds you back: with this file and a key in place, it sends talk questions, and they cost money.
+>
+> Until then the talk is off, and that is its normal state. `shirabe who --kind talk` says `off` and names every setting as unset, and the service's log says at each start that the talk is off because there is no such file. Look-ups are not touched by it.
+
+A talk question is a short question with what was said before it: a summary, at most five earlier exchanges and at most three recorded decisions. The model may search the web and has no other tool, not even one to fetch a page. If it asks for another one, nothing is run and the question ends as `failed`, `tool`. The answer comes in parts, each either `cited` with its sources or `explained`. One talk question and one look-up can be at work at the same time.
+
+Its settings are in a file of their own, `~/.config/shirabe/talk.toml`. If one is missing or wrong, the talk is off and `shirabe who --kind talk` names it; the look-ups go on. These values were chosen by judgment. **They are neither measured nor recommended:**
+
+```toml
+most_minutes = 3             # whole minutes: ceiling for a question's time
+most_cost = 0.50             # ceiling for a question's cost
+most_characters = 8000       # ceiling for the characters handed in, and for those of the answer
+month_cost = 10.00           # for all talk questions of a month together
+currency = "USD"             # of the amounts and the prices
+wind_down_percent = 75       # 1 to 99: from this share of the time on it no longer searches
+model = "claude-sonnet-5-6"
+prices.input = 2.00          # per 1,000,000 tokens, as are the next three
+prices.cache_write = 2.50    # the price for 5 minutes
+prices.cache_read = 0.10
+prices.output = 10.00
+prices.search = 10.00        # per 1,000 searches
+searches = 2                 # the most searches for one question
+answer_tokens = 4000         # the most tokens the model writes at a time
+tokens_per_character = 1.25  # a guess, for Japanese
+fixed_tokens = 2000          # a guess: what each request holds besides its texts
+search_tokens = 10000        # a guess: what one search brings
+```
+
+The prices are those of Claude Sonnet 5.6 on 2027-01-01.
+
+- **All that is handed over goes to Anthropic**, the summary, the earlier exchanges and the decisions included, and words of it can stand in search queries. What is said under [What leaves the machine](#what-leaves-the-machine) holds here too.
+- **`most_cost` and `month_cost` are limits on starting, not ceilings.** A request is sent only if its estimate fits into both. With the values above, a question with 8000 characters handed in reserves about 0.49 USD. The provider may let the model run more often than shirabe reckons with; by the same guesses one question could then cost about 1.60. The answer is still handed on, and says in `met` that a limit was passed.
+- **`month_cost` goes by shirabe's own count**, in months of UTC. A question counts in the month in which it began, also after `forget`. Look-ups do not count in it. Each currency has a count of its own: after a change of `currency` the new one begins at 0, and if you change it back, the first count goes on.
+- **The workspace's spend limit is shared.** Both kinds use the same key, so either can use it up, and then both end as `failed`, `provider_limit`.
+
 ## Change a setting
 
 Edit the file, then start the service again. Until then the old values count.
@@ -203,6 +240,12 @@ Each job is one file, `jobs/<key>.json` in the folder. If one is damaged, the se
 
    If you know what the job had cost, write that in place of `0.00`: the caller counts with it.
 
+   For a talk question, use this line instead. Put in the month in which it began (UTC), its currency and what it had cost, else the month's amount no longer counts it:
+
+   ```json
+   {"kind":"talk","state":"forgotten","taken":true,"worked_seconds":0,"cost":"0.00","cost_final":true,"month":"2027-01","month_currency":"USD"}
+   ```
+
 4. Start the service.
 
 **What this means for the key.** Mended like this, the key stays closed: `show` says `forgotten`, and an `ask` with that key is refused. The job's request and page are gone.
@@ -229,4 +272,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --no-fail-fast
 ```
 
-`shirabe-stand-in` is the same program with a look-up that the tests steer, or with the real one against a stand-in of the provider. It is not for use, and it never opens the key. No test sends anything to the provider. The tests in `tests/connection.rs` listen on a port of 127.0.0.1. What each command prints in each state is kept in `tests/fixtures/outputs/`.
+`shirabe-stand-in` is the same program with a look-up that the tests steer, or with the real one against a stand-in of the provider. It is not for use, and it never opens the key. No test sends anything to the provider. The tests in `tests/connection.rs` listen on a port of 127.0.0.1. What each command prints in each state is kept in `tests/fixtures/outputs/`, and for the talk in `tests/fixtures/outputs-talk/`.

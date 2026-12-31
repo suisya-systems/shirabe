@@ -1,13 +1,15 @@
-//! The command line. Every option is required, once.
+//! The command line. Every option is required, once, but for `--kind`.
 
 use std::ffi::OsString;
 
 use crate::amount::{Amount, is_digits};
-use crate::job::Limits;
+use crate::job::{Kind, Limits};
 
 pub const USAGE: &str = "usage:
   shirabe who
+  shirabe who --kind talk
   shirabe ask --desk D --folder F --key K --minutes M --cost C --currency CUR --wait-hours W  (request on stdin)
+  shirabe ask --kind talk --desk D --folder F --key K --minutes M --cost C --currency CUR --characters N  (question as JSON on stdin)
   shirabe show --desk D --key K
   shirabe answer --desk D --folder F --key K --question Q  (answer on stdin)
   shirabe cancel --desk D --key K
@@ -16,11 +18,14 @@ pub const USAGE: &str = "usage:
 
 pub enum Command {
     Serve,
-    Who,
+    Who {
+        kind: Kind,
+    },
     Ask {
         desk: String,
         folder: String,
         key: String,
+        kind: Kind,
         limits: Limits,
     },
     Show {
@@ -58,12 +63,18 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Malformed>
             Command::Serve
         }
         "who" => {
-            options(rest, [])?;
-            Command::Who
+            let (kind, rest) = kind(rest)?;
+            options(&rest, [])?;
+            Command::Who { kind }
         }
         "ask" => {
-            let [desk, folder, key, minutes, cost, currency, wait_hours] = options(
-                rest,
+            let (kind, rest) = kind(rest)?;
+            let last = match kind {
+                Kind::LookUp => "--wait-hours",
+                Kind::Talk => "--characters",
+            };
+            let [desk, folder, key, minutes, cost, currency, most] = options(
+                &rest,
                 [
                     "--desk",
                     "--folder",
@@ -71,13 +82,15 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Malformed>
                     "--minutes",
                     "--cost",
                     "--currency",
-                    "--wait-hours",
+                    last,
                 ],
             )?;
+            let most = whole(last, &most)?;
             Command::Ask {
                 desk: hex("--desk", desk)?,
                 folder,
                 key: hex("--key", key)?,
+                kind,
                 limits: Limits {
                     minutes: whole("--minutes", &minutes)?,
                     cost: Amount::parse(&cost)
@@ -87,7 +100,8 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Malformed>
                     } else {
                         return Err("--currency takes three capital letters".into());
                     },
-                    wait_hours: whole("--wait-hours", &wait_hours)?,
+                    wait_hours: (kind == Kind::LookUp).then_some(most),
+                    characters: (kind == Kind::Talk).then_some(most),
                 },
             }
         }
@@ -122,6 +136,27 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Malformed>
 fn desk_and_key(args: &[String]) -> Result<[String; 2], Malformed> {
     let [desk, key] = options(args, ["--desk", "--key"])?;
     Ok([hex("--desk", desk)?, hex("--key", key)?])
+}
+
+/// Takes `--kind` out of the options. Without it the call is about look-ups.
+fn kind(args: &[String]) -> Result<(Kind, Vec<String>), Malformed> {
+    let mut kind = None;
+    let mut rest = Vec::new();
+    for option in args.chunks(2) {
+        match option {
+            [name, value] if name == "--kind" => {
+                if value != "talk" {
+                    return Err("--kind takes talk alone".into());
+                }
+                if kind.replace(Kind::Talk).is_some() {
+                    return Err("--kind is given twice".into());
+                }
+            }
+            [name] if name == "--kind" => return Err("--kind has no value".into()),
+            _ => rest.extend_from_slice(option),
+        }
+    }
+    Ok((kind.unwrap_or_default(), rest))
 }
 
 fn options<const N: usize>(args: &[String], names: [&str; N]) -> Result<[String; N], Malformed> {
