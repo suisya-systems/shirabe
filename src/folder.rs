@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::args::is_hex;
-use crate::job::Job;
-use crate::settings::{Ceilings, Fault};
+use crate::job::{Job, Kind};
+use crate::settings::{Ceilings, Fault, TalkCeilings};
 
 /// Why something could not be done. The text holds no key and no text of a job.
 pub enum Trouble {
@@ -50,12 +50,36 @@ pub struct Record {
     /// Always there, if only as `null`: one that is lost is not taken for no job.
     #[serde(deserialize_with = "present")]
     pub newest: Option<String>,
+    /// The same two for the talk. A record from before there was a talk has
+    /// neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk: Option<Result<TalkCeilings, Vec<Fault>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_talk: Option<String>,
 }
 
 impl Record {
-    /// Whether its names have their form. The newest key becomes part of a path.
+    /// Whether its names have their form. The newest keys become part of a path.
     fn is_whole(&self) -> bool {
-        is_hex(&self.desk) && self.newest.as_deref().is_none_or(is_hex)
+        is_hex(&self.desk)
+            && self.newest.as_deref().is_none_or(is_hex)
+            && self.newest_talk.as_deref().is_none_or(is_hex)
+    }
+
+    /// It counts only for a job of its own kind: an `ask` that was cut off may
+    /// have left a key here that the other kind took later.
+    pub fn newest(&self, kind: Kind) -> Option<&String> {
+        match kind {
+            Kind::LookUp => self.newest.as_ref(),
+            Kind::Talk => self.newest_talk.as_ref(),
+        }
+    }
+
+    pub fn set_newest(&mut self, kind: Kind, key: String) {
+        match kind {
+            Kind::LookUp => self.newest = Some(key),
+            Kind::Talk => self.newest_talk = Some(key),
+        }
     }
 }
 
@@ -79,6 +103,11 @@ pub fn home() -> Result<PathBuf, Trouble> {
 
 pub fn settings_path(home: &Path) -> PathBuf {
     home.join(".config/shirabe/settings.toml")
+}
+
+/// A file of its own, so that no fault in it can reach the look-ups.
+pub fn talk_settings_path(home: &Path) -> PathBuf {
+    home.join(".config/shirabe/talk.toml")
 }
 
 fn place(home: &Path) -> PathBuf {
@@ -285,6 +314,8 @@ impl Locked<'_> {
             desk: random_name()?,
             most: Err(Vec::new()),
             newest: None,
+            talk: None,
+            newest_talk: None,
         })
     }
 

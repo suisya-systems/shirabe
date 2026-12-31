@@ -1,9 +1,10 @@
-//! The settings file. The service alone reads it; the commands go by what the
-//! service wrote into the record.
+//! The settings files, one for the look-ups and one for the talk. The service
+//! alone reads them; the commands go by what the service wrote into the record.
 
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read as _};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,27 @@ const NAMES: [&str; 15] = [
     "answer_tokens",
 ];
 
+/// Those of the talk, in their own file. None names a tool or an address.
+const TALK_NAMES: [&str; 17] = [
+    "most_minutes",
+    "most_cost",
+    "most_characters",
+    "month_cost",
+    "currency",
+    "wind_down_percent",
+    "model",
+    "prices.input",
+    "prices.cache_write",
+    "prices.cache_read",
+    "prices.output",
+    "prices.search",
+    "searches",
+    "answer_tokens",
+    "tokens_per_character",
+    "fixed_tokens",
+    "search_tokens",
+];
+
 pub struct Settings {
     pub ceilings: Ceilings,
     pub asking: Asking,
@@ -51,8 +73,50 @@ impl Ceilings {
         limits.minutes <= self.minutes
             && limits.cost <= self.cost
             && limits.currency == self.currency
-            && limits.wait_hours <= self.wait_hours
+            && limits.wait_hours.is_some_and(|it| it <= self.wait_hours)
     }
+}
+
+pub struct TalkSettings {
+    pub ceilings: TalkCeilings,
+    pub asking: TalkAsking,
+}
+
+/// In this order they are `talk` in the answer to `who --kind talk`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TalkCeilings {
+    pub minutes: u64,
+    pub cost: Amount,
+    pub currency: String,
+    pub characters: u64,
+    /// For all talk questions of a month together.
+    pub month: Amount,
+}
+
+impl TalkCeilings {
+    pub fn allow(&self, limits: &Limits) -> bool {
+        limits.minutes <= self.minutes
+            && limits.cost <= self.cost
+            && limits.currency == self.currency
+            && limits.characters.is_some_and(|it| it <= self.characters)
+    }
+}
+
+/// How the provider is asked a talk question, and what it takes for that.
+pub struct TalkAsking {
+    pub wind_down_percent: u64,
+    pub model: String,
+    pub prices: Prices,
+    /// The most in one question.
+    pub searches: u64,
+    pub answer_tokens: u64,
+    /// The next three are guesses that the estimates go by. This one has
+    /// decimals, so it is held in millionths like an amount.
+    pub tokens_per_character: Amount,
+    /// Of all that is sent with each question besides its texts.
+    pub fixed_tokens: u64,
+    /// What one search brings.
+    pub search_tokens: u64,
 }
 
 /// How the provider is asked, and what it takes for that.
@@ -105,18 +169,78 @@ impl fmt::Display for Fault {
 }
 
 pub fn list(faults: &[Fault]) -> String {
-    let faults: Vec<_> = faults.iter().map(Fault::to_string).collect();
-    format!("the settings stop the service: {}", faults.join(", "))
+    format!("the settings stop the service: {}", named(faults))
 }
 
-pub struct Read {
-    pub settings: Result<Settings, Vec<Fault>>,
+pub fn named(faults: &[Fault]) -> String {
+    let faults: Vec<_> = faults.iter().map(Fault::to_string).collect();
+    faults.join(", ")
+}
+
+pub struct Read<T> {
+    pub settings: Result<T, Vec<Fault>>,
     /// What the person should also know, a line each.
     pub remarks: Vec<String>,
+    /// Whether the file as a whole gave no settings. The remark says why.
+    pub is_lost: bool,
 }
 
-pub fn read(path: &Path) -> Read {
-    let text = match fs::read_to_string(path) {
+pub fn read(path: &Path) -> Read<Settings> {
+    find(path, fs::read_to_string(path), &NAMES, |found| {
+        found.settings()
+    })
+}
+
+pub fn read_talk(path: &Path) -> Read<TalkSettings> {
+    find(path, read_at_once(path), &TALK_NAMES, |found| found.talk())
+}
+
+/// As the C library has it for each system.
+const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
+    0x0004
+} else if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6"
+)) {
+    0x0080
+} else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+    0x4000
+} else {
+    0o4000
+};
+
+/// Far above any use. Without it a huge file could use up the memory.
+const MOST_BYTES: u64 = 64 * 1024;
+
+/// Reads a plain file. Anything else, such as a pipe that nobody writes to,
+/// would hold up the start of the service, and the look-ups with it.
+fn read_at_once(path: &Path) -> io::Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    // Asked of what was opened: the name may stand for something else by now.
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is no plain file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MOST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MOST_BYTES {
+        return Err(io::Error::other("it is too long"));
+    }
+    String::from_utf8(bytes).map_err(|_| io::Error::other("it is not UTF-8"))
+}
+
+fn find<T>(
+    path: &Path,
+    text: io::Result<String>,
+    names: &[&str],
+    settings: fn(&mut Found) -> Option<T>,
+) -> Read<T> {
+    let all = |kind, remark| all(names, kind, remark);
+    let text = match text {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return all(Kind::Unset, format!("there is no file {}", path.display()));
@@ -144,43 +268,45 @@ pub fn read(path: &Path) -> Read {
         table: &table,
         faults: Vec::new(),
     };
-    let settings = found.settings();
+    let settings = settings(&mut found);
     Read {
         settings: settings.ok_or(found.faults),
-        remarks: unknown(&table)
+        remarks: unknown(&table, names)
             .iter()
             .map(|name| format!("unknown setting {name:?}"))
             .collect(),
+        is_lost: false,
     }
 }
 
-fn all(kind: Kind, remark: String) -> Read {
-    let faults = NAMES.map(|name| Fault {
-        setting: name.into(),
+fn all<T>(names: &[&str], kind: Kind, remark: String) -> Read<T> {
+    let fault = |name: &&str| Fault {
+        setting: (*name).into(),
         kind,
-    });
+    };
     Read {
-        settings: Err(faults.into()),
+        settings: Err(names.iter().map(fault).collect()),
         remarks: vec![remark],
+        is_lost: true,
     }
 }
 
-fn unknown(table: &DeTable) -> Vec<String> {
+fn unknown(table: &DeTable, known: &[&str]) -> Vec<String> {
     let mut names = Vec::new();
     for (name, value) in table {
         let name = name.get_ref();
-        if NAMES.contains(&name.as_ref()) && !name.contains('.') {
+        if known.contains(&name.as_ref()) && !name.contains('.') {
             continue;
         }
         let prefix = format!("{name}.");
-        if !NAMES.iter().any(|known| known.starts_with(&prefix)) {
+        if !known.iter().any(|known| known.starts_with(&prefix)) {
             names.push(name.to_string());
         } else if let DeValue::Table(inner) = value.get_ref() {
             names.extend(
                 inner
                     .keys()
                     .map(|inner| format!("{prefix}{}", inner.get_ref()))
-                    .filter(|name| !NAMES.contains(&name.as_str())),
+                    .filter(|name| !known.contains(&name.as_str())),
             );
         }
     }
@@ -201,11 +327,7 @@ impl Found<'_> {
         let currency = self.get("currency", currency);
         let wind_down_percent = self.get("wind_down_percent", percent);
         let model = self.get("model", model);
-        let input = self.get("prices.input", amount);
-        let cache_write = self.get("prices.cache_write", amount);
-        let cache_read = self.get("prices.cache_read", amount);
-        let output = self.get("prices.output", amount);
-        let search = self.get("prices.search", amount);
+        let prices = self.prices();
         let request_searches = self.get("request_searches", whole);
         let request_fetches = self.get("request_fetches", whole);
         let page_tokens = self.get("page_tokens", whole);
@@ -220,18 +342,63 @@ impl Found<'_> {
             asking: Asking {
                 wind_down_percent: wind_down_percent?,
                 model: model?,
-                prices: Prices {
-                    input: input?,
-                    cache_write: cache_write?,
-                    cache_read: cache_read?,
-                    output: output?,
-                    search: search?,
-                },
+                prices: prices?,
                 request_searches: request_searches?,
                 request_fetches: request_fetches?,
                 page_tokens: page_tokens?,
                 answer_tokens: answer_tokens?,
             },
+        })
+    }
+
+    /// The same for the talk.
+    fn talk(&mut self) -> Option<TalkSettings> {
+        let minutes = self.get("most_minutes", whole);
+        let cost = self.get("most_cost", amount);
+        let characters = self.get("most_characters", whole);
+        let month = self.get("month_cost", amount);
+        let currency = self.get("currency", currency);
+        let wind_down_percent = self.get("wind_down_percent", percent);
+        let model = self.get("model", model);
+        let prices = self.prices();
+        let searches = self.get("searches", whole);
+        let answer_tokens = self.get("answer_tokens", whole);
+        let tokens_per_character = self.get("tokens_per_character", amount);
+        let fixed_tokens = self.get("fixed_tokens", whole);
+        let search_tokens = self.get("search_tokens", whole);
+        Some(TalkSettings {
+            ceilings: TalkCeilings {
+                minutes: minutes?,
+                cost: cost?,
+                currency: currency?,
+                characters: characters?,
+                month: month?,
+            },
+            asking: TalkAsking {
+                wind_down_percent: wind_down_percent?,
+                model: model?,
+                prices: prices?,
+                searches: searches?,
+                answer_tokens: answer_tokens?,
+                tokens_per_character: tokens_per_character?,
+                fixed_tokens: fixed_tokens?,
+                search_tokens: search_tokens?,
+            },
+        })
+    }
+
+    fn prices(&mut self) -> Option<Prices> {
+        let input = self.get("prices.input", amount);
+        let cache_write = self.get("prices.cache_write", amount);
+        let cache_read = self.get("prices.cache_read", amount);
+        let output = self.get("prices.output", amount);
+        let search = self.get("prices.search", amount);
+        Some(Prices {
+            input: input?,
+            cache_write: cache_write?,
+            cache_read: cache_read?,
+            output: output?,
+            search: search?,
         })
     }
 

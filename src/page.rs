@@ -1,5 +1,7 @@
 //! Makes the page out of the last answer's text and the sources it cites.
 
+use std::net::Ipv6Addr;
+
 use serde_json::Value;
 
 /// Characters (Unicode scalar values) of a page, its sources and notes included.
@@ -164,11 +166,7 @@ fn source(citation: &Value, fetched: &[String]) -> String {
         .as_str()
         .or_else(|| citation["document_title"].as_str())
         .unwrap_or_default();
-    let title: String = title
-        .chars()
-        .map(|it| if is_unprintable(it) { ' ' } else { it })
-        .collect();
-    let title = beginning(title.trim(), MOST_FOR_TITLE).trim_end();
+    let title = shown_title(title);
     let address = citation["url"].as_str().or_else(|| {
         let at = usize::try_from(citation["document_index"].as_u64()?).ok()?;
         fetched.get(at).map(String::as_str)
@@ -181,6 +179,63 @@ fn source(citation: &Value, fetched: &[String]) -> String {
     } else {
         format!("{title} {address}")
     }
+}
+
+pub fn shown_title(title: &str) -> String {
+    let title: String = title
+        .chars()
+        .map(|it| if is_unprintable(it) { ' ' } else { it })
+        .collect();
+    beginning(title.trim(), MOST_FOR_TITLE).trim_end().into()
+}
+
+/// The address for a field of its own, and whether it was cut to its scheme and
+/// host for its length. `None` when it cannot lead to a web page.
+pub fn web_address(address: &str) -> Option<(String, bool)> {
+    let (scheme, rest) = address.split_once("://")?;
+    shown(address)?;
+    let site = rest.split(['/', '?', '#', '\\']).next()?;
+    let site = site.rsplit('@').next()?;
+    if !is_host_with_port(site) {
+        return None;
+    }
+    if length(address) <= MOST_FOR_ADDRESS {
+        Some((address.into(), false))
+    } else {
+        Some((format!("{scheme}://{site}"), true))
+    }
+}
+
+/// A name or an address of the internet, and a port if there is a colon.
+fn is_host_with_port(site: &str) -> bool {
+    let (is_host, port) = if let Some(rest) = site.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match after.strip_prefix(':') {
+            None if !after.is_empty() => return false,
+            port => port,
+        };
+        (host.parse::<Ipv6Addr>().is_ok(), port)
+    } else {
+        let (host, port) = match site.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (site, None),
+        };
+        // Not only ASCII: a name may stand there in its own script.
+        let is_forbidden = |it: char| it.is_ascii() && !it.is_ascii_alphanumeric();
+        let is_label = |label: &str| {
+            !label.is_empty() && !label.replace(['-', '_'], "").contains(is_forbidden)
+        };
+        // One dot may stand at the end, for the root of all names.
+        let name = host.strip_suffix('.').unwrap_or(host);
+        (name.split('.').all(is_label), port)
+    };
+    // A colon with nothing after it stands for the usual port.
+    let is_port = |port: &str| {
+        port.is_empty() || port.bytes().all(|it| it.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    };
+    is_host && port.is_none_or(is_port)
 }
 
 /// The address as it is, or the site alone when it is too long. `None` when it
@@ -214,11 +269,11 @@ fn is_unprintable(it: char) -> bool {
         || matches!(it, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn length(text: &str) -> usize {
+pub fn length(text: &str) -> usize {
     text.chars().count()
 }
 
-fn beginning(text: &str, most: usize) -> &str {
+pub fn beginning(text: &str, most: usize) -> &str {
     match text.char_indices().nth(most) {
         Some((end, _)) => &text[..end],
         None => text,

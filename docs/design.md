@@ -17,7 +17,9 @@ The caller is one program of the same person on the same machine. It runs these 
 | Command | stdin | What it does |
 | --- | --- | --- |
 | `shirabe who` | none | Prints the desk's name D, its folder F and its ceilings |
+| `shirabe who --kind talk` | none | The same with the ceilings of [the talk](#the-talk), or why it is off |
 | `shirabe ask --desk D --folder F --key K --minutes M --cost C --currency CUR --wait-hours W` | the request | Writes the job down with these limits. The same key with the same bytes and limits is the same job; with others it is refused |
+| `shirabe ask --kind talk --desk D --folder F --key K --minutes M --cost C --currency CUR --characters N` | the question as JSON | The same for a question of the talk |
 | `shirabe show --desk D --key K` | none | Prints the job. Changes nothing |
 | `shirabe answer --desk D --folder F --key K --question Q` | the answer | Answers the question that waits (Issue 3; until then refused as `question`) |
 | `shirabe cancel --desk D --key K` | none | Ends the job. An ended job stays as it ended. An unknown key is written down as cancelled |
@@ -27,6 +29,7 @@ The caller is one program of the same person on the same machine. It runs these 
 - An answer: `{"interface": 1, "desk": D, "folder": F, "job": {...}}`; for `who`, `"most": {"minutes", "cost", "currency", "wait_hours"}` in place of `job`.
 - `state` is one of `waiting`, `working`, `question`, `done`, `failed`, `cancelled`, `forgotten`, `none`; `reason` one of `time`, `cost`, `provider_limit`, `interrupted`, `no_answer`, `error`.
 - A refusal: `{"interface": 1, "desk": D, "folder": F, "refused": R}`, R one of `limit`, `busy`, `key`, `question`, `desk`. This call took nothing.
+- For the talk alone there are also the reasons `tool` and `month`, the refusal `off`, and in `job` the fields `kind` and `reply`. What is printed for a look-up has none of them.
 
 ## The interface, made exact
 
@@ -41,7 +44,7 @@ The caller is one program of the same person on the same machine. It runs these 
 | K | 32 lower-case hexadecimal digits (128 bits). D has the same form. Another form is a malformed call |
 | Fields of `job` | Always there: `state`, `taken`, `answered` (`null` when no answer was taken), `worked_seconds`, `cost`, `cost_final`, `runner_seen_at`. Only where they apply: `question`, `page`, `reason` |
 | Unknown key in `show` | `state` `none`, `taken` false, `answered` null, `worked_seconds` 0, `cost` `"0.00"`, `cost_final` false (nothing has ended; an `ask` may still come). Never given for a key whose file cannot be read: the command fails |
-| `busy` | Another job has not ended (`waiting`, `working` or `question`). A job that waits through a restart is that one job, so there is no queue |
+| `busy` | Another job of the same kind has not ended (`waiting`, `working` or `question`). A job that waits through a restart is that one job, so there is no queue |
 | `--folder F` on `ask` and `answer` | F exactly as `who` printed it, compared byte for byte with the F this call would print. Another F is refused as `desk`, before stdin is read and before anything changes. Left out, the call is malformed |
 | Order of the checks in `ask` | `desk` (D, then F), then `limit`, both before stdin is read. Then under the lock: D and F again; a known key gives its job (same bytes and limits) or `key`; then the ceilings again; then `busy`; then the job is written |
 | Order in `answer` | `desk` (D, then F) before stdin; then stdin; then `question` |
@@ -82,6 +85,7 @@ Not taken:
 | --- | --- | --- |
 | Folder F | `<home>/.local/share/shirabe` | `<home>/Library/Application Support/shirabe` |
 | Settings | `<home>/.config/shirabe/settings.toml` | the same |
+| Settings of the talk | `<home>/.config/shirabe/talk.toml` | the same |
 
 - Both are found from `HOME` alone. The `XDG_*` variables are ignored on purpose: a service manager and a caller often have different ones, and the two sides would then use two folders.
 - The settings are outside F, because F is to hold nothing of the person's besides the key and the record.
@@ -94,8 +98,8 @@ What is in F:
 
 | File | Holds | Written by |
 | --- | --- | --- |
-| `record.json` | D; the ceilings in force, or the faults of the settings that stopped the last start; the key of the newest job | service at start; `ask` (newest key) |
-| `jobs/<K>.json` | One job: its limits, request, state, page, reason and numbers, and what is reserved for a request under way | `ask`, `cancel`, `forget`, service |
+| `record.json` | D; the ceilings in force, or the faults of the settings that stopped the last start; the key of the newest job; for the talk the same two, `talk` and `newest_talk` | service at start; `ask` (newest key) |
+| `jobs/<K>.json` | One job: its limits, request, state, page, reason and numbers, and what is reserved for a request under way. For a talk question also `kind`, `month`, `month_currency`, and `reply` in place of the page | `ask`, `cancel`, `forget`, service |
 | `alive.json` | When the service was last alive | service, at a good start after `record.json`, and every 30 s |
 | `lock` | Nothing; held for each change | all but `show` and `who` |
 | `serving` | Nothing; held by the service as long as it runs | service |
@@ -126,8 +130,8 @@ What is in F:
 - The service reads the job again under the lock before each write. If a `cancel` or `forget` came first, it writes numbers alone, so a page that arrives late is dropped and an erased text cannot come back.
 - `forget` writes a file with the key, the state `forgotten`, `taken`, `answered`, `worked_seconds`, `cost` and `cost_final`, and what is reserved while the look-up still runs. Limits, request, question, answer, page and reason go.
 - `cost_final` cannot stay false for good: each start of the service looks through all jobs once and settles any that ended while no service ran. A start that a faulty setting stops does this too, so that no job says `working` until somebody mends the settings. A `waiting` job waits on.
-- With each sign of life the service looks through the whole record again, as at its start, but for the job at work. So a job whose damaged file was mended is settled within 30 s without a new start, and a record or `jobs/` that is lost, damaged or at odds with a waiting job stops the service within that time, also in the middle of a look-up.
-- The newest key says which job may begin, but it is not trusted alone, since an older copy of `record.json` may have been put back. `ask` looks through all jobs and is `busy` if any has not ended. A waiting job that is not the newest stops the service (exit 78) until the person has forgotten it: whether it has worked before, nobody can say.
+- With each sign of life the service looks through the whole record again, as at its start, but for the jobs at work, at most one of each kind. So a job whose damaged file was mended is settled within 30 s without a new start, and a record or `jobs/` that is lost, damaged or at odds with a waiting job stops the service within that time, also in the middle of a look-up.
+- The newest key says which job may begin, but it is not trusted alone, since an older copy of `record.json` may have been put back. `ask` looks through all jobs and is `busy` if any of its kind has not ended. A waiting job that is not the newest of its kind stops the service (exit 78) until the person has forgotten it: whether it has worked before, nobody can say.
 - No file of a job is ever removed, so no key is ever free again. This is one small file for each job ever asked.
 - A job file that cannot be read does not stop the service: such files are counted on stderr and left alone. A command that needs one fails. If it is the newest job, every new `ask` fails until the person has mended it, since nobody can say whether that job has ended. The README says how to mend one, and that deleting it frees its key.
 
@@ -192,7 +196,7 @@ What follows an answer; the first row that fits holds. "Text" is the text after 
 - One line of visible ASCII in the plain file `key`, open to its owner alone. Else no request is sent, the job ends `failed`, `error`, cost 0, and stderr says why, as it does at the start.
 - It goes into the header `x-api-key` and nowhere else; its type can neither be printed nor written as JSON.
 - The address is a constant. No setting, argument, variable or file changes it; proxies from the environment and redirects are off, and only HTTPS is spoken. Only the stand-in can take another address, a port of 127.0.0.1, and it opens no key file.
-- stderr gets the HTTP status and the name of the provider's error, never its message.
+- stderr gets the HTTP status and the name of the provider's error if it is one of those in its documents, never another name and never its message.
 
 ### Reserving and counting
 
@@ -218,8 +222,54 @@ What follows an answer; the first row that fits holds. "Text" is the text after 
 - `provider_limit`: HTTP 400 whose message begins `You have reached your specified` and holds `usage limits`, or HTTP 429 with the code `enforced_spend_limit_reached`. Any other error is `error`.
 - An answer that breaks off counts with its reservation, whatever figures it gave before.
 
+## The talk
+
+A second kind of job: a short question with what was said before it, which gets a short answer in parts. It has a place, ceilings, a model and an amount for the month of its own, so it runs beside a look-up. It stays off until Issue 10 has given it a process of its own; the README says so. All else said above holds for it too, but for what follows.
+
+### In and out
+
+- On stdin: `{"question": "...", "summary": "...", "exchanges": [{"asked": "...", "answered": "..."}], "decisions": ["..."]}`. Only `question` is required; at most five exchanges and three decisions. An unknown field, a blank text or any other form is a malformed call.
+- `--characters` is the limit for all characters handed in, and again for those of the answer. There is no `--wait-hours`, since a talk question never asks back.
+- The order of the checks: `desk`; exit 1 if the service is stopped by its settings; `off`; `limit`; then stdin and its form; `limit` for what was handed in; then under the lock as for a look-up. A key belongs to one kind: under the other it is refused as `key`.
+- `reply` is `{"parts": [...], "met": [...]}`. A part is `cited` with its `sources`, or `explained`, by the provider's citations alone and never by what the text says. A source is `{"web": {"title", "address"}}` or `{"handed": "summary" | "asked" | "answered" | "decision", "number"}`. A citation that leads to neither counts as none. An address of more than 500 characters is given as scheme and host with `"cut": true`.
+- `met` lists the limits that were met or passed: `cost`, `month`, `time`, `characters`, `tokens`. It is empty when none was.
+
+### The conversation
+
+- `src/talk.rs` holds it behind one call, `answer(order, purse, stop)`. All that goes in is in the order; all that comes out is the reservations, the costs and the reply. A process of its own can stand there.
+- The fixed `system` text and the question are the only orders. Everything else handed over is a `search_result` block with citations on and a `source` made here, such as `handed:decision:2`.
+- The list of tools is one constant: `web_search_20250305`, with `searches` as `max_uses`. The provider counts that over a turn, so a question stays one turn.
+
+What follows an answer; the first row that fits holds:
+
+| Answer | Next |
+| --- | --- |
+| Any block but text, thinking, a `server_tool_use` named `web_search`, or its result | `failed`, `tool`. Nothing is run and no request follows |
+| `end_turn` or `max_tokens` with text after the last search | The reply |
+| It was a write-up | `failed`, `error` |
+| Usage incomplete | `failed`, `error` |
+| `end_turn` or `max_tokens` without text | A write-up, if it fits |
+| `pause_turn` | The turn goes on, if the time is not wound down and the estimate fits; else a write-up, if that fits |
+| Anything else, `refusal` included | `failed`, `error` |
+
+What does not fit ends the question as `failed` with the first of `time`, `cost`, `month` that holds.
+
+### Its cost
+
+- The estimate is the look-up's without fetches. The size of the first request is `fixed_tokens` and `tokens_per_character` for each character of the texts and their labels; bytes, as in the look-up, would be too much for Japanese. An estimate must fit into what is left of the question's cost and of the month.
+- **A limit on starting, not a ceiling.** An answer that has passed the cost is handed on and says so in `met`, while a look-up fails.
+- What the month has used is stored nowhere. Under the lock, before each reservation and at the end, the service adds up the files of all other talk questions with the same month and currency, and the question at work from memory. So `forget` and a restart change nothing in it, and a damaged file counts again once it is mended.
+- The log gets one line for each request: estimate, cost, the four counts of tokens, searches, and why it stopped, in one of the program's own words. Without a whole answer the line has the estimate alone; what is counted then is in the job's `cost`.
+
+### Beside a look-up
+
+- One loop serves two places. With both at work each waits half as long for news.
+- A newest key counts only for a job of its own kind. An `ask` that was cut off can leave a key in `newest_talk` that a look-up takes later, and the other way round.
+- **Known limit until Issue 10:** both run in one process. If one ignores its stop for 60 s, the service aborts, and the other ends as `interrupted`.
+
 ## The settings
 
+- The talk has a file of its own, so that no fault in it, not even broken TOML, reaches the look-ups. Its 17 settings go by the rules below, but a fault turns the talk off and stops nothing: the record and the log name it. The file is opened without waiting and must be a plain one, so a pipe there cannot hold up the start. Above 64 KiB it counts as unreadable.
 - A bare number or string in TOML: `most_minutes = 60`, `most_cost = 5.00`, `currency = "USD"`, `prices.input = 4.00`. No value and no default stands in the code; the first values stand in the README alone.
 - The ceilings are `most_minutes`, `most_cost`, `most_wait_hours` and `currency`; they alone are in the record. The look-up has `wind_down_percent` (1 to 99), `model`, the five `prices`, `request_searches`, `request_fetches`, `page_tokens` and `answer_tokens`. The prices are in `currency`: four for 1,000,000 tokens, `prices.search` for 1,000 searches.
 - The service writes the values it started with into the record, and the commands go by those. A change takes effect when the service is started again.
@@ -245,6 +295,8 @@ But for one in `src/connection.rs`, the tests use nothing of the library. That o
 | `tests/connection.rs` | The HTTP client against a listener of the test: path and headers, `cancel` and the time limit close the connection, no redirect is followed, no proxy is used, errors are told apart |
 | `tests/edges.rs` | Rare turns of the look-up: a call left open by an earlier answer and a result without its call are not sent back; a page left out like this is not counted among the sources; a kept text is the page once the search winds down; a number of searches from before the search does not count; a service that fails during a request leaves its reservation; a key file that is too long is refused; a provider that cannot be reached costs nothing |
 | `tests/outputs.rs` | Each command in each state this program can reach, compared with `tests/fixtures/outputs/*.json`. D, F and times are replaced by fixed values of the same type, since they differ on each run and F would hold a machine's path |
+| `tests/talk_edges.rs` | Rare cases of the talk: an error whose name is not in the provider's documents leaves no word of it in the log; settings that are far too long turn the talk off while look-ups go on; a hundred thousand sources are told apart in time, and as many results matched with their calls; what stands after the most characters is left out with its sources; an address with a malformed host is no source |
+| `tests/talk_kind.rs` | The talk, against a provider made of files. A call of any other tool, at the provider or here, is never run: programs named `makiba`, `gh`, `git` and `curl` stand ready and leave no trace. What is handed over goes out as material and counts with its labels. Parts and sources. Each limit at two values, and `met` for each. The month over `forget`, a restart, another currency and a file mended in between. Both kinds side by side. Each fault of `talk.toml` turns the talk off while look-ups go on. The log holds no word of the provider's. What the README gives as values, and as the line for a damaged file, is run as it stands. The outputs are compared with `tests/fixtures/outputs-talk/*.json` |
 
 - The shortest time limit is a full minute. The service code therefore takes the length of a minute, of the 60 s and of the 30 s from the program that runs it: `shirabe` always gives the real ones, the stand-in those in its files.
 - That an `ask` has passed its first checks is shown by its reading: the test sends more than a pipe can hold and keeps stdin open.

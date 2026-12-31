@@ -24,6 +24,10 @@
 //! Beside `replies/` it writes `requests/<n>.json`, the body of request n, and
 //! first `requests/<n>.reserved`, what the job's file held as reserved when the
 //! request went out.
+//!
+//! The talk always asks such a provider, by files of its own with numbers of
+//! their own: `talk-replies/<n>`, `talk-requests/<n>.json` and
+//! `talk-requests/<n>.reserved`.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -35,7 +39,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use shirabe::{
-    Amount, Connection, Http, Key, Line, LookUp, Order, Pace, Provider, Purse, Reason, Sent, Stop,
+    Amount, Connection, Http, Key, Line, LookUp, Order, Pace, Provider, Purse, Reason, Reply, Sent,
+    Stop, Talk, TalkOrder,
 };
 
 const TURN: Duration = Duration::from_millis(10);
@@ -73,6 +78,7 @@ impl Steered {
         if self.path("replies").is_dir() {
             let line = Scripted {
                 home: self.home.clone(),
+                files: LOOK_UP,
             };
             return Some(Provider::stand_in(NO_KEY, line));
         }
@@ -113,15 +119,47 @@ impl LookUp for Steered {
     }
 }
 
+impl Talk for Steered {
+    fn answer(&self, order: &TalkOrder, purse: &Purse, stop: &Stop) -> Result<Reply, Reason> {
+        let line = Scripted {
+            home: self.home.clone(),
+            files: TALK,
+        };
+        Provider::stand_in(NO_KEY, line).answer(order, purse, stop)
+    }
+}
+
+/// Where the files of one kind are, so that two jobs at once do not mix.
+#[derive(Clone, Copy)]
+struct Files {
+    replies: &'static str,
+    requests: &'static str,
+    /// The field of the record that names the job.
+    newest: &'static str,
+}
+
+const LOOK_UP: Files = Files {
+    replies: "stand-in/replies",
+    requests: "stand-in/requests",
+    newest: "newest",
+};
+const TALK: Files = Files {
+    replies: "stand-in/talk-replies",
+    requests: "stand-in/talk-requests",
+    newest: "newest_talk",
+};
+
 /// A provider made of files.
 struct Scripted {
     home: PathBuf,
+    files: Files,
 }
 
 impl Line for Scripted {
     fn open(&self, stop: &Stop) -> Box<dyn Connection> {
         Box::new(Script {
             home: self.home.clone(),
+            files: self.files,
             stop: stop.clone(),
         })
     }
@@ -129,6 +167,7 @@ impl Line for Scripted {
 
 struct Script {
     home: PathBuf,
+    files: Files,
     stop: Stop,
 }
 
@@ -143,7 +182,7 @@ impl Script {
         let read =
             |path: &Path| -> Option<Value> { serde_json::from_slice(&fs::read(path).ok()?).ok() };
         let record = read(&folder.join("record.json"))?;
-        let newest = record["newest"].as_str()?;
+        let newest = record[self.files.newest].as_str()?;
         let job = read(&folder.join("jobs").join(format!("{newest}.json")))?;
         job["reserved"].as_str().map(str::to_owned)
     }
@@ -151,7 +190,7 @@ impl Script {
 
 impl Connection for Script {
     fn send(&self, body: &str, _: &Key, ends: Instant) -> Sent {
-        let requests = self.home.join("stand-in/requests");
+        let requests = self.home.join(self.files.requests);
         let number = (1..)
             .find(|number| !requests.join(format!("{number}.json")).exists())
             .unwrap_or(1);
@@ -167,7 +206,7 @@ impl Connection for Script {
         {
             return Sent::Not;
         }
-        let reply = self.home.join(format!("stand-in/replies/{number}"));
+        let reply = self.home.join(self.files.replies).join(number.to_string());
         loop {
             if let Ok(reply) = fs::read_to_string(&reply) {
                 let (status, body) = reply.split_once('\n').unwrap_or((&reply, ""));

@@ -101,20 +101,28 @@ pub fn read(body: impl Read) -> Result<Answer, String> {
     }
 }
 
-/// A name of the provider's that may stand in a log: it can hold no text of a
-/// job and no key.
-pub fn plain_name(name: &Value) -> String {
-    match name.as_str() {
-        Some(name)
-            if (1..=64).contains(&name.len())
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_') =>
-        {
-            name.into()
-        }
-        _ => "an error without a plain name".into(),
-    }
+/// The names of errors in the provider's documents, as of 2027-01-01.
+const ERRORS: [&str; 11] = [
+    "invalid_request_error",
+    "authentication_error",
+    "billing_error",
+    "permission_error",
+    "not_found_error",
+    "conflict_error",
+    "request_too_large",
+    "rate_limit_error",
+    "api_error",
+    "timeout_error",
+    "overloaded_error",
+];
+
+/// The name of an error for the log. Any other name is left out: it could hold
+/// a text of a job.
+pub fn plain_name(name: &Value) -> &'static str {
+    ERRORS
+        .into_iter()
+        .find(|known| name == known)
+        .unwrap_or("an error with an unknown name")
 }
 
 #[derive(Default)]
@@ -185,7 +193,7 @@ impl Reading {
                 self.searches = searches.as_u64().or(self.searches);
             }
             "message_stop" => return Ok(true),
-            "error" => return Err(plain_name(&event["error"]["type"])),
+            "error" => return Err(plain_name(&event["error"]["type"]).into()),
             _ => {}
         }
         Ok(false)
