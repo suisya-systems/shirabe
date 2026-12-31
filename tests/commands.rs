@@ -279,6 +279,26 @@ fn a_moved_folder_takes_no_text_under_its_old_name() {
 }
 
 #[test]
+fn a_folder_replaced_while_a_request_is_sent_says_whose_it_is_now() {
+    let programs = programs();
+    let home = Home::new(programs);
+    let desk = desk_at_rest(&home);
+    let other = Home::new(programs);
+    let other_desk = desk_at_rest(&other);
+    assert_ne!(other_desk.name, desk.name);
+
+    let call = ask_under_way(&home, &desk, &"x".repeat(MORE_THAN_A_PIPE));
+    fs::rename(home.folder(), home.path.join("away")).unwrap();
+    fs::rename(other.folder(), home.folder()).unwrap();
+    let before = snapshot(&home.folder());
+    let out = call.finish(b"end");
+    out.assert_refused("desk");
+    assert_eq!(out.json()["desk"], other_desk.name.as_str());
+    assert_eq!(out.json()["folder"], desk.folder.as_str());
+    assert_eq!(snapshot(&home.folder()), before);
+}
+
+#[test]
 fn a_limit_is_refused_before_the_request_is_read() {
     let home = Home::new(programs());
     let desk = desk_at_rest(&home);

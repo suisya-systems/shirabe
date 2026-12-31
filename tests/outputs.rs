@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::{env, fs};
 
+use common::provider::{Used, answer, cited, found, refusals, results, search, settings, text};
 use common::{Ask, Call, Desk, Home, K1, K2, OTHER_DESK, Out, Programs, ask, programs};
 use serde_json::Value;
 
@@ -57,8 +58,64 @@ fn with_number(line: &str, field: &str, number: &str) -> String {
     }
 }
 
+/// The states that only the real look-up brings about, here against a provider
+/// that the test plays. Their pages say so, since they are read elsewhere too.
+fn reach_with_provider(programs: Programs, state: &str) -> (Home, Desk, Option<common::Service>) {
+    const TEXT: &str = "This page comes from a stand-in provider of shirabe's tests, \
+                        not from a real look-up. A lighthouse is a tower with a light.";
+    let home = Home::new(programs).with_provider();
+    if state == "done-early" {
+        home.set(&settings(&[("wind_down_percent", "4")]));
+    }
+    let service = home.serve();
+    let desk = home.desk();
+    let ask = Ask {
+        cost: "5.00",
+        ..ask(K1)
+    };
+    home.ask(&desk, ask, REQUEST).job();
+    home.wait_for_request(&desk, K1, 1);
+    let source = found("https://example.com/lighthouse", "Lighthouse");
+    let cited_text = cited(TEXT, std::slice::from_ref(&source));
+    let used = Used(1000, 2000, 3000, 400, 1);
+    match state {
+        "failed-provider-limit" => {
+            let [(status, body, _), ..] = refusals();
+            home.reply(1, status, &body);
+        }
+        "done-cut" => {
+            let ships = (1..300).map(|number| format!(" Ship {number} passes."));
+            let long: String = ships.collect();
+            let blocks = [search("s1"), results("s1"), cited_text, text(&long)];
+            home.answer_request(1, &answer("end_turn", &blocks, used));
+        }
+        "done-early" => {
+            let much = Used(10_000, 0, 0, 10_000, 1);
+            let blocks = [search("s1"), results("s1")];
+            home.answer_request(1, &answer("pause_turn", &blocks, much));
+            home.wait_for_request(&desk, K1, 2);
+            home.answer_request(2, &answer("end_turn", &[cited_text], used));
+        }
+        _ => unreachable!("{state}"),
+    }
+    home.wait_for_end(&desk, K1);
+    (home, desk, Some(service))
+}
+
+/// The limits that `reach` gave to the job in this state.
+fn ask_of(state: &str) -> Ask<'static> {
+    let cost = match state {
+        "failed-provider-limit" | "done-cut" | "done-early" => "5.00",
+        _ => ask(K1).cost,
+    };
+    Ask { cost, ..ask(K1) }
+}
+
 /// A home in which K1 is in this state, with its service as long as it runs.
 fn reach(programs: Programs, state: &str) -> (Home, Desk, Option<common::Service>) {
+    if matches!(state, "failed-provider-limit" | "done-cut" | "done-early") {
+        return reach_with_provider(programs, state);
+    }
     let home = Home::new(programs);
     home.steer("cost", "0.25");
     if state == "failed-time" {
@@ -117,7 +174,7 @@ fn of_state(programs: Programs, state: &str, outputs: &mut Outputs) {
     let (home, desk, service) = reach(programs, state);
     let name = |command: &str| format!("{command}-{state}");
     if state != "none" {
-        let asked = home.ask(&desk, ask(K1), REQUEST);
+        let asked = home.ask(&desk, ask_of(state), REQUEST);
         outputs.keep(&name("ask"), &desk, &asked);
     }
     outputs.keep(&name("show"), &desk, &home.show(&desk, K1));
@@ -179,6 +236,9 @@ fn each_output_is_as_it_is_kept() {
         "failed-interrupted",
         "cancelled",
         "forgotten",
+        "failed-provider-limit",
+        "done-cut",
+        "done-early",
     ] {
         of_state(programs, state, &mut outputs);
     }

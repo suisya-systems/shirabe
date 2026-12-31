@@ -11,24 +11,47 @@
 //! | `hold` | While it is there, a stop is ignored |
 //! | `late-page` | Returned instead of a failure when the look-up is stopped |
 //! | `minute-ms`, `grace-ms`, `pulse-ms` | The lengths of time, read at the start |
+//!
+//! With one of these the real look-up runs instead, against a stand-in of the
+//! provider. No key file is ever opened here, and no other address than this
+//! machine's own can be named:
+//!
+//! | File | Meaning |
+//! | --- | --- |
+//! | `replies/<n>` | The answer to request n: its HTTP status on the first line, then its body. Until the file is there the request is under way |
+//! | `port` | Requests go to a listener on this port of 127.0.0.1 |
+//!
+//! Beside `replies/` it writes `requests/<n>.json`, the body of request n, and
+//! first `requests/<n>.reserved`, what the job's file held as reserved when the
+//! request went out.
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use shirabe::{Amount, LookUp, Pace, Reason, Stop};
+use serde_json::Value;
+use shirabe::{
+    Amount, Connection, Http, Key, Line, LookUp, Order, Pace, Provider, Purse, Reason, Sent, Stop,
+};
 
 const TURN: Duration = Duration::from_millis(10);
+const NO_KEY: &str = "stand-in-key";
 
-struct Steered(PathBuf);
+struct Steered {
+    home: PathBuf,
+}
 
 impl Steered {
+    fn path(&self, name: &str) -> PathBuf {
+        self.home.join("stand-in").join(name)
+    }
+
     fn read(&self, name: &str) -> Option<String> {
-        fs::read_to_string(self.0.join(name)).ok()
+        fs::read_to_string(self.path(name)).ok()
     }
 
     fn length(&self, name: &str, real: Duration) -> Duration {
@@ -44,21 +67,36 @@ impl Steered {
             pulse: self.length("pulse-ms", Pace::REAL.pulse),
         }
     }
+
+    /// The real look-up, when the tests gave it a provider.
+    fn provider(&self) -> Option<Provider> {
+        if self.path("replies").is_dir() {
+            let line = Scripted {
+                home: self.home.clone(),
+            };
+            return Some(Provider::stand_in(NO_KEY, line));
+        }
+        let port = self.read("port")?.trim().parse().ok()?;
+        Some(Provider::stand_in(NO_KEY, Http::local(port)))
+    }
 }
 
 impl LookUp for Steered {
-    fn look_up(&self, _: &str, cost: &dyn Fn(Amount), stop: &Stop) -> Result<String, Reason> {
+    fn look_up(&self, order: &Order, purse: &Purse, stop: &Stop) -> Result<String, Reason> {
+        if let Some(provider) = self.provider() {
+            return provider.look_up(order, purse, stop);
+        }
         OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.0.join("calls"))
+            .open(self.path("calls"))
             .and_then(|mut calls| calls.write_all(b"look-up\n"))
             .map_err(|_| Reason::Error)?;
         let mut told = None;
         loop {
             let now = self.read("cost").and_then(|text| Amount::parse(&text));
             if let Some(amount) = now.filter(|_| now != told) {
-                cost(amount);
+                purse.cost_so_far(amount);
                 told = now;
             }
             if stop.wait(TURN) {
@@ -75,8 +113,83 @@ impl LookUp for Steered {
     }
 }
 
+/// A provider made of files.
+struct Scripted {
+    home: PathBuf,
+}
+
+impl Line for Scripted {
+    fn open(&self, stop: &Stop) -> Box<dyn Connection> {
+        Box::new(Script {
+            home: self.home.clone(),
+            stop: stop.clone(),
+        })
+    }
+}
+
+struct Script {
+    home: PathBuf,
+    stop: Stop,
+}
+
+impl Script {
+    /// What the newest job's file holds as reserved, or nothing.
+    fn reserved(&self) -> Option<String> {
+        let folder = self.home.join(if cfg!(target_os = "macos") {
+            "Library/Application Support/shirabe"
+        } else {
+            ".local/share/shirabe"
+        });
+        let read =
+            |path: &Path| -> Option<Value> { serde_json::from_slice(&fs::read(path).ok()?).ok() };
+        let record = read(&folder.join("record.json"))?;
+        let newest = record["newest"].as_str()?;
+        let job = read(&folder.join("jobs").join(format!("{newest}.json")))?;
+        job["reserved"].as_str().map(str::to_owned)
+    }
+}
+
+impl Connection for Script {
+    fn send(&self, body: &str, _: &Key, ends: Instant) -> Sent {
+        let requests = self.home.join("stand-in/requests");
+        let number = (1..)
+            .find(|number| !requests.join(format!("{number}.json")).exists())
+            .unwrap_or(1);
+        let put = |name: String, content: &str| {
+            let new = requests.join("being-written");
+            fs::create_dir_all(&requests)
+                .and_then(|()| fs::write(&new, content))
+                .and_then(|()| fs::rename(&new, requests.join(name)))
+        };
+        let reserved = self.reserved().unwrap_or_default();
+        if put(format!("{number}.reserved"), &reserved).is_err()
+            || put(format!("{number}.json"), body).is_err()
+        {
+            return Sent::Not;
+        }
+        let reply = self.home.join(format!("stand-in/replies/{number}"));
+        loop {
+            if let Ok(reply) = fs::read_to_string(&reply) {
+                let (status, body) = reply.split_once('\n').unwrap_or((&reply, ""));
+                return match status.parse() {
+                    Ok(status) => Sent::Answered {
+                        status,
+                        body: Box::new(Cursor::new(body.to_owned())),
+                    },
+                    Err(_) => Sent::Broken,
+                };
+            }
+            if self.stop.wait(TURN) || Instant::now() >= ends {
+                return Sent::Broken;
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    let steered = Steered(PathBuf::from(env::var_os("HOME").unwrap_or_default()).join("stand-in"));
+    let steered = Steered {
+        home: PathBuf::from(env::var_os("HOME").unwrap_or_default()),
+    };
     let pace = steered.pace();
     shirabe::main(steered, move || pace)
 }

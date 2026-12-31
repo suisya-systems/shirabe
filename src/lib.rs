@@ -4,11 +4,16 @@
 mod amount;
 mod args;
 mod commands;
+mod connection;
+mod conversation;
 mod folder;
 mod job;
+mod key;
 mod lookup;
+mod page;
 mod service;
 mod settings;
+mod stream;
 
 use std::env;
 use std::ffi::c_int;
@@ -19,8 +24,11 @@ use std::process::{ExitCode, abort};
 use std::sync::Arc;
 
 pub use amount::Amount;
+pub use connection::{Connection, Http, Line, Sent};
+pub use conversation::Provider;
 pub use job::Reason;
-pub use lookup::{LookUp, NoLookUp, Stop};
+pub use key::Key;
+pub use lookup::{LookUp, Order, Purse, Stop};
 pub use service::Pace;
 
 use args::Command;

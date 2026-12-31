@@ -9,8 +9,9 @@ use common::{Ask, Desk, Home, K1, K2, REQUEST, SETTINGS, ask, programs, snapshot
 use serde_json::json;
 
 fn settings(minutes: &str, cost: &str, wait_hours: &str, currency: &str) -> String {
+    let (_, others) = SETTINGS.split_once("currency = \"USD\"\n").unwrap();
     format!(
-        "most_minutes = {minutes}\nmost_cost = {cost}\nmost_wait_hours = {wait_hours}\ncurrency = \"{currency}\"\n"
+        "most_minutes = {minutes}\nmost_cost = {cost}\nmost_wait_hours = {wait_hours}\ncurrency = \"{currency}\"\n{others}"
     )
 }
 
@@ -171,25 +172,108 @@ fn each_fault_of_each_setting_stops_the_service_and_is_named() {
 }
 
 #[test]
+fn each_fault_of_a_setting_for_the_provider_stops_the_service_and_is_named() {
+    let home = Home::new(programs());
+    home.serve().kill();
+    let desk = home.desk();
+    // Another line in place of the one that sets this name.
+    let with = |name: &str, line: &str| {
+        let start = format!("{name} = ");
+        let lines = SETTINGS.lines();
+        lines
+            .map(|it| if it.starts_with(&start) { line } else { it })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // The largest share is taken, and a price that nobody asked for is told.
+    let most = with("wind_down_percent", "wind_down_percent = 99");
+    home.set(&format!("{most}\nprices.inptu = 4\n"));
+    let log = home.serve().log();
+    assert!(log.contains("prices.inptu"), "{log}");
+
+    let whole = [
+        "wind_down_percent",
+        "request_searches",
+        "request_fetches",
+        "page_tokens",
+        "answer_tokens",
+    ];
+    let prices = [
+        "prices.input",
+        "prices.cache_write",
+        "prices.cache_read",
+        "prices.output",
+        "prices.search",
+    ];
+    for name in whole.into_iter().chain(prices) {
+        let mut cases = vec![("0", "zero"), ("-1", "negative"), ("\"5\"", "unreadable")];
+        if name.starts_with("prices.") {
+            cases.push(("1.0000001", "unreadable"));
+        } else {
+            cases.push(("1.5", "unreadable"));
+        }
+        if name == "wind_down_percent" {
+            cases.push(("100", "unreadable"));
+        }
+        home.set(&with(name, ""));
+        assert_faults(&home, &desk, &[&format!("{name} is unset")]);
+        for (value, kind) in cases {
+            home.set(&with(name, &format!("{name} = {value}")));
+            assert_faults(&home, &desk, &[&format!("{name} is {kind}")]);
+        }
+    }
+    home.set(&with("model", ""));
+    assert_faults(&home, &desk, &["model is unset"]);
+    for value in ["\"\"", "\"a model\"", "5"] {
+        home.set(&with("model", &format!("model = {value}")));
+        assert_faults(&home, &desk, &["model is unreadable"]);
+    }
+
+    let without_prices: String = SETTINGS
+        .lines()
+        .filter(|line| !line.starts_with("prices."))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    home.set(&format!("{without_prices}prices = 5\n"));
+    let faults = prices.map(|name| format!("{name} is unreadable"));
+    assert_faults(&home, &desk, &faults.each_ref().map(String::as_str));
+}
+
+#[test]
 fn all_faults_are_named_at_once() {
     let home = Home::new(programs());
     home.serve().kill();
     let desk = home.desk();
     home.set("most_minutes = 0\nmost_cost = -5\ncurrency = \"dollars\"\n");
-    assert_faults(
-        &home,
-        &desk,
-        &[
-            "most_minutes is zero",
-            "most_cost is negative",
-            "most_wait_hours is unset",
-            "currency is unreadable",
-        ],
-    );
-    let all = |kind| {
-        ["most_minutes", "most_cost", "most_wait_hours", "currency"]
-            .map(|name| format!("{name} is {kind}"))
-    };
+    let names = [
+        "most_minutes",
+        "most_cost",
+        "most_wait_hours",
+        "currency",
+        "wind_down_percent",
+        "model",
+        "prices.input",
+        "prices.cache_write",
+        "prices.cache_read",
+        "prices.output",
+        "prices.search",
+        "request_searches",
+        "request_fetches",
+        "page_tokens",
+        "answer_tokens",
+    ];
+    let faults: Vec<String> = names
+        .iter()
+        .map(|name| match *name {
+            "most_minutes" => "most_minutes is zero".into(),
+            "most_cost" => "most_cost is negative".into(),
+            "currency" => "currency is unreadable".into(),
+            name => format!("{name} is unset"),
+        })
+        .collect();
+    let faults: Vec<&str> = faults.iter().map(String::as_str).collect();
+    assert_faults(&home, &desk, &faults);
+    let all = |kind| names.map(|name| format!("{name} is {kind}"));
 
     fs::remove_file(home.settings()).unwrap();
     let unset = all("unset");

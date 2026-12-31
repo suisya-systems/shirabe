@@ -1,10 +1,12 @@
-# Design: shirabe takes a job, keeps it and says what became of it
+# Design: shirabe takes a job, looks it up, keeps it and says what became of it
 
-This is the design of the program without its look-up. The look-up (Issue 2) and the question to the person (Issue 3) build on it.
+This is the design of the program with its look-up. The question to the person (Issue 3) builds on it. Nothing here has met the real provider yet: what is said of it was read in its documents on 2026-12-31. Issue 8 tries it with a real key and measures.
 
 ## In short
 
-- Rust, three direct dependencies: `serde`, `serde_json`, `toml`. No database, no async runtime, no network code.
+- Rust, four direct dependencies: `serde`, `serde_json`, `toml`, `ureq`. No database, no async runtime.
+- The look-up is a conversation with a model over the provider's Messages API. It may use web search and web fetch, both of which run at the provider, and nothing else.
+- Before each request its highest cost is worked out and written down; only then is it sent.
 - One folder, open to its owner alone, with one small file for each job. `forget` replaces that file by one without texts, so nothing has to be scrubbed out of a database.
 - One resident service, `shirabe serve`, started by systemd (Linux) or launchd (macOS). The commands never start work; they only read and write the folder.
 
@@ -44,7 +46,7 @@ The caller is one program of the same person on the same machine. It runs these 
 | Order of the checks in `ask` | `desk` (D, then F), then `limit`, both before stdin is read. Then under the lock: D and F again; a known key gives its job (same bytes and limits) or `key`; then the ceilings again; then `busy`; then the job is written |
 | Order in `answer` | `desk` (D, then F) before stdin; then stdin; then `question` |
 | Text on stdin | UTF-8. Anything else is a malformed call, since an answer in JSON could not give it back |
-| `desk` in a refusal | The name of the desk that answers, not the D it was given |
+| `desk` in a refusal | The name of the desk that answers, not the D it was given. If the folder was replaced by another desk's while `ask` read its request, it is the one that is there now |
 | Exit code | 0 when a JSON object was printed, a refusal included. 1 when the command failed. 2 when the call itself is malformed. With 1 and 2 stdout is empty and stderr says why. A caller can go by the JSON alone |
 
 What follows from these:
@@ -64,10 +66,12 @@ Rust: one program file for both systems with no runtime beside it; file locks (`
 | --- | --- |
 | `serde` (derive), `serde_json` | Answers on stdout and the files of the record |
 | `toml` (only `parse`, `std`) | The settings file. Its `DeTable` keeps a number as it was written, so an amount never passes through floating point |
+| `ureq` (only `rustls`) | HTTPS. It blocks like the rest of the program, and `Agent::shutdown()` ends a read from another thread. With it come `rustls`, `webpki-roots` (the certificate authorities, as of its release) and `aws-lc-sys`, which needs a C compiler to build |
 | `tempfile` (tests only) | A throwaway home folder for each test |
 
 Not taken:
 
+- The provider's SDK for Rust: beta, async only, needs a newer Rust than 1.89, takes an address from the environment, and tries again by itself, which one reservation would not cover.
 - `rusqlite`: texts would stay in free pages and the write-ahead log unless scrubbed.
 - `clap`: a few commands whose options are all required, once each.
 - Crates for time, random numbers or `libc`: whole seconds, `/dev/urandom` and the standard library do. Two C functions, `setrlimit` and on Linux `prctl`, are declared by hand.
@@ -91,12 +95,12 @@ What is in F:
 | File | Holds | Written by |
 | --- | --- | --- |
 | `record.json` | D; the ceilings in force, or the faults of the settings that stopped the last start; the key of the newest job | service at start; `ask` (newest key) |
-| `jobs/<K>.json` | One job: its limits, request, state, page, reason and numbers | `ask`, `cancel`, `forget`, service |
+| `jobs/<K>.json` | One job: its limits, request, state, page, reason and numbers, and what is reserved for a request under way | `ask`, `cancel`, `forget`, service |
 | `alive.json` | When the service was last alive | service, at a good start after `record.json`, and every 30 s |
 | `lock` | Nothing; held for each change | all but `show` and `who` |
 | `serving` | Nothing; held by the service as long as it runs | service |
 | `new`, `jobs/new` | The next content of one file, renamed into place within its own directory | whoever holds `lock` |
-| `key` | The provider's key; read from Issue 2 on | the person |
+| `key` | The provider's key; read when a job begins | the person |
 
 - **Each change** is made under `lock`: write `new` in the directory of the file it replaces, sync it, rename, sync that directory; only then does the command answer. A reader sees the old file or the new one, never a half. A command that is killed loses the lock with the process. Whoever takes the lock first looks again whether F and `jobs/` are still folders of their owner alone, then removes any `new` left behind in either place, so no text stays there. A command that finds the job already as it should be syncs `jobs/` before it answers, since the one that wrote it may have been killed before its sync.
 - **`ask` writes the newest key first, then the job.** Killed in between, the pointer names a job that does not exist, which counts as no job. The other order could leave an accepted job that the service never sees. A job file that exists but cannot be read is not that case: `ask` then fails.
@@ -120,14 +124,14 @@ What is in F:
 | any ended state | `cancel`; `forget` of a forgotten one | no change |
 
 - The service reads the job again under the lock before each write. If a `cancel` or `forget` came first, it writes numbers alone, so a page that arrives late is dropped and an erased text cannot come back.
-- `forget` writes a file with the key, the state `forgotten`, `taken`, `answered`, `worked_seconds`, `cost` and `cost_final`. Limits, request, question, answer, page and reason go.
+- `forget` writes a file with the key, the state `forgotten`, `taken`, `answered`, `worked_seconds`, `cost` and `cost_final`, and what is reserved while the look-up still runs. Limits, request, question, answer, page and reason go.
 - `cost_final` cannot stay false for good: each start of the service looks through all jobs once and settles any that ended while no service ran. A start that a faulty setting stops does this too, so that no job says `working` until somebody mends the settings. A `waiting` job waits on.
 - With each sign of life the service looks through the whole record again, as at its start, but for the job at work. So a job whose damaged file was mended is settled within 30 s without a new start, and a record or `jobs/` that is lost, damaged or at odds with a waiting job stops the service within that time, also in the middle of a look-up.
 - The newest key says which job may begin, but it is not trusted alone, since an older copy of `record.json` may have been put back. `ask` looks through all jobs and is `busy` if any has not ended. A waiting job that is not the newest stops the service (exit 78) until the person has forgotten it: whether it has worked before, nobody can say.
 - No file of a job is ever removed, so no key is ever free again. This is one small file for each job ever asked.
 - A job file that cannot be read does not stop the service: such files are counted on stderr and left alone. A command that needs one fails. If it is the newest job, every new `ask` fails until the person has mended it, since nobody can say whether that job has ended. The README says how to mend one, and that deleting it frees its key.
 
-What `forget` does not cover: freed blocks of the disk, swap, a backup of the whole machine, and copies or second names of a file that somebody made. shirabe makes no backup; the README says how to leave the folder out of the machine's.
+What `forget` does not cover: what was sent to the provider, freed blocks of the disk, swap, a backup of the whole machine, and copies or second names of a file that somebody made. shirabe makes no backup; the README says how to leave the folder out of the machine's.
 
 ## The service
 
@@ -135,16 +139,17 @@ What `forget` does not cover: freed blocks of the disk, swap, a backup of the wh
 - It reads the settings, settles what the last run left, writes the ceilings or the faults into `record.json`, and looks for a waiting job twice a second.
 - The look-up runs on a thread of its own. Meanwhile the service writes `alive.json` and the job's `worked_seconds` every 30 s, and `cost` whenever the look-up reports a new one. Time in which the machine sleeps is not worked time.
 - It ends a job as `failed`: `time` when its minutes are used up, `cost` when its cost has passed its limit, also when a page came with that cost. The wait for an answer is only stored; it has no effect before Issue 3.
-- The look-up is a trait with one method: it gets the request, a way to report cost, and a stop signal it can wait on at any time, whether or not it has a cost to report. It returns a page or a reason.
+- A look-up that has returned is judged by the moment it returned, taken in its own thread, and not by the moment the service gets the lock. Once it has the lock the service looks for news again before it judges, so a page that came in time counts however long the wait was.
+- The look-up is a trait: it gets the request with its limits, a way to reserve and report cost, and a stop signal it can wait on at any time or hang a hook on. It returns a page or a reason.
 - The service raises the stop signal on `cancel`, `forget`, used-up time and used-up cost, and starts no other job until the look-up has ended. If it has not ended 60 s later, the service aborts, and the next start settles the job. So a look-up that hangs cannot keep `cost_final` false or overlap the next job. The 60 s are fixed in the code.
-- `shirabe` itself has no look-up yet. A job it is given ends `failed`, `error`, cost 0.
-- The stand-in is a second program, `shirabe-stand-in`, which runs the same service code with a look-up steered by files in `<home>/stand-in/`, outside F. The shipped program thus has no hidden switch for tests. The README's install line names `--bin shirabe` alone.
+- A waiting job whose currency is no longer that of the settings is not begun, since the prices are in the new one: `failed`, `error`, cost 0.
+- The stand-in is a second program, `shirabe-stand-in`, which runs the same service code with a look-up steered by files in `<home>/stand-in/`, outside F, or with the real look-up against answers from files or a listener on 127.0.0.1. The shipped program thus has no hidden switch for tests. The README's install line names `--bin shirabe` alone.
 
 How the service ends, and whether it is started again:
 
 | End | How | Started again |
 | --- | --- | --- |
-| A faulty setting; a folder that is a link or open to others; a record or `jobs/` lost or unreadable; anything in F that permissions keep the service from; a waiting job that the record does not name | exit 78 | no: the person mends it first |
+| A faulty setting; a folder that is a link or open to others; a record or `jobs/` lost or unreadable; anything else in F that permissions keep the service from, but for the file of a single job, which is left alone and counted like a damaged one, and the key, without which only the look-ups fail; a waiting job that the record does not name | exit 78 | no: the person mends it first |
 | Another service runs | exit 1 | systemd tries again; launchd does not |
 | A look-up that does not stop, a panic, any other error (a full disk) | abort (SIGABRT) | yes, by both |
 | SIGKILL | | systemd yes; launchd not before the next login or a start by hand, since it counts only crash signals |
@@ -153,19 +158,80 @@ How the service ends, and whether it is started again:
 - `service/shirabe.plist`: a LaunchAgent with `RunAtLoad`, `KeepAlive` with `Crashed`, core size 0, and stderr in a log under `<home>/Library/Logs`. It starts at login, not before. launchd starts it again at once, but by its default not more often than once in 10 s. The release build aborts on a panic.
 - **No memory dump**, since it would keep a request's text outside F, where `forget` cannot reach it. Before they read anything both programs set their core size to 0 (`setrlimit`) and on Linux also `prctl(PR_SET_DUMPABLE, 0)`, which holds where dumps are piped to a program and the core size does not. If either fails they go no further. The crash report macOS writes holds call stacks and registers, not the program's memory.
 
+## The look-up
+
+### The conversation
+
+Each request holds the model, `answer_tokens` as `max_tokens`, one fixed `system` text, the messages so far and two tools: `web_search_20250305` with `request_searches` as `max_uses`, and `web_fetch_20250910` with `request_fetches`, `page_tokens` and citations. Later versions of the tools by default let the model write code that runs at the provider, so they are not used. No fallback model is named, since it would have other prices.
+
+What follows an answer; the first row that fits holds. "Text" is the text after the last use of a tool, and not only spaces.
+
+| Answer | Next |
+| --- | --- |
+| Usage incomplete | Text after `end_turn` or `max_tokens` is the page, else `failed`, `error`. The conversation does not go on, since its size is not known |
+| `end_turn`, and a call was refused as `max_uses_exceeded` | The model wanted more. Its text, if any, is kept, and a user message lets it search on |
+| `end_turn` or `max_tokens` with text | The page. After `max_tokens` it says that it was cut |
+| `end_turn` or `max_tokens` without text | A write-up |
+| `pause_turn` | The answer is sent back as it came, and the turn goes on |
+| Anything else, `refusal` included | `failed`, `error` |
+
+- **A write-up** is one request with the message "write the page now", `tool_choice` `none` and effort `low`, so that thinking is less likely to use up `max_tokens`. One without text ends the job as `failed`, `error`.
+- **Before each user message that is added**, "search on" and "write the page now" alike, calls without a result, calls that were cut off, results without a call, blank texts and the thinking that then no longer stands where it was thought are left out of the answers since the last user message: the provider refuses a user message after an open call.
+- **Winding down.** Before each request but the first: once cost or time has reached `wind_down_percent` of the job's limit, or a request that searches no longer fits into the cost, nothing more is searched. This is asked before a write-up too. A kept text is then the page; else a write-up is sent if it fits; else `failed`, `cost`. The page says that it was written early. Time is looked at again under the lock and just before sending. A request already under way runs on.
+- But for what is left out like this, earlier messages never change, nor do the `system` text and the tools, since the provider checks thinking blocks against them. The one cache marker moves to the last user message.
+- No request is tried again.
+
+### The page
+
+- The text, with the numbers of the sources after each part that cites them, then the notes, then `Sources:` with number, title and address. A page without a citation says that no source is cited.
+- A citation of a fetched page holds only the number of the document, which is matched with the fetched pages in the conversation, in order. A source without a known `http` or `https` address is listed as "address not known".
+- At most 3000 characters with all that. A longer page loses its end and the sources cited only there, and says so. The sources take at most 1500 characters; no text stays that has lost all of its sources. An address of more than 500 characters is given as its site.
+
+### The key
+
+- One line of visible ASCII in the plain file `key`, open to its owner alone. Else no request is sent, the job ends `failed`, `error`, cost 0, and stderr says why, as it does at the start.
+- It goes into the header `x-api-key` and nowhere else; its type can neither be printed nor written as JSON.
+- The address is a constant. No setting, argument, variable or file changes it; proxies from the environment and redirects are off, and only HTTPS is spoken. Only the stand-in can take another address, a port of 127.0.0.1, and it opens no key file.
+- stderr gets the HTTP status and the name of the provider's error, never its message.
+
+### Reserving and counting
+
+`cost` is what is settled. `reserved` stands in the job's file alone and in no answer.
+
+| | When |
+| --- | --- |
+| Made | Before each request, by the service under the lock, if `cost` and it fit into the limit. The look-up sends only once it is on disk |
+| Given back | The time for sending passed in between |
+| Replaced by the cost | An answer came whole. An HTTP 4xx costs nothing, nor does a request of which no byte of the body was sent |
+| Added to `cost` | The look-up returned without settling it, or the service was started again: the request was cut off by `cancel`, `forget`, time, an error or the end of the service, and nobody knows what it cost. This is one write with `cost_final` |
+
+- `cost_final` is true only when no request is under way and nothing is reserved.
+- With T = `request_searches` + `request_fetches`, P = `page_tokens`, A = `answer_tokens`, C = tokens of the conversation and n = T + 2, a request that searches reserves n × C + A × (1 + ... + (n − 1)) + P × (1 + ... + T + T) tokens at the dearest of the three input prices, n × A at the price of output, and `request_searches` searches. The model is asked again after each result and reads all that was there before; one more time is for a refused call. A write-up reserves C and A once.
+- C is the bytes of the first request. After an answer it is the larger of all tokens in its usage, and C before it + what was written + P for each result; to this come the bytes of each message added.
+- **This is an estimate, not a ceiling.** The size of search results is not documented, `page_tokens` does not hold for a PDF, and more calls may be refused than one. The spend limit of the workspace is the outer bound.
+- Usage is complete with all three input figures, the output figure of a `message_delta`, and, if there was a search, their number in a `message_delta`: the one at the start of the answer is from before any search. A missing figure is never taken for 0: the answer then counts with its reservation.
+- All sums are whole numbers, rounded up once for each request. One that cannot be held is above every limit.
+
+### How a request ends
+
+- Each job has a connection pool of its own. The stop signal closes it, which ends the read under way. The end of the job's time is also the deadline of the request itself, so it holds while the service waits for the lock. Finding the name and connecting take at most 10 s each.
+- `provider_limit`: HTTP 400 whose message begins `You have reached your specified` and holds `usage limits`, or HTTP 429 with the code `enforced_spend_limit_reached`. Any other error is `error`.
+- An answer that breaks off counts with its reservation, whatever figures it gave before.
+
 ## The settings
 
-- A bare number or string in TOML: `most_minutes = 60`, `most_cost = 5.00`, `most_wait_hours = 72`, `currency = "USD"`. No value and no default stands in the code; the first values stand in the README alone.
+- A bare number or string in TOML: `most_minutes = 60`, `most_cost = 5.00`, `currency = "USD"`, `prices.input = 4.00`. No value and no default stands in the code; the first values stand in the README alone.
+- The ceilings are `most_minutes`, `most_cost`, `most_wait_hours` and `currency`; they alone are in the record. The look-up has `wind_down_percent` (1 to 99), `model`, the five `prices`, `request_searches`, `request_fetches`, `page_tokens` and `answer_tokens`. The prices are in `currency`: four for 1,000,000 tokens, `prices.search` for 1,000 searches.
 - The service writes the values it started with into the record, and the commands go by those. A change takes effect when the service is started again.
 - Each fault is named with its setting and kind: unset, unreadable, zero, negative. All faults are named, not only the first.
-- With the file missing, all four are unset. With a file that is not TOML or cannot be opened, all four are unreadable, with the line of the error where there is one.
-- A number in another form is unreadable: a quoted one, a fraction for a whole number, more than 6 decimals, an exponent, one too large to hold. For `currency`, anything but three capital letters is unreadable; zero and negative apply to the three numbers.
+- With the file missing, all are unset. With a file that is not TOML or cannot be opened, all are unreadable, with the line of the error where there is one. If `prices` is no table, its five are unreadable.
+- A number in another form is unreadable: a quoted one, a fraction for a whole number, more than 6 decimals, an exponent, one too large to hold, 100 or more for `wind_down_percent`. For `currency`, anything but three capital letters is unreadable, and for `model` anything but letters, digits, `-`, `.` and `_`; zero and negative apply to the numbers.
 - An unknown name is reported on stderr and does not stop the service.
 - After a start with a fault, `who` and `ask` fail and name the settings (a wrong D or F is still refused as `desk`). `show`, `answer`, `cancel` and `forget` go on working, so a caller can still learn what became of a job.
 
 ## Tests
 
-The tests use nothing of the library. They take the paths of `shirabe` and `shirabe-stand-in` from Cargo's variables, run them as a caller would, and need no port. None is skipped on either system but the two cases named below as Linux only.
+But for one in `src/connection.rs`, the tests use nothing of the library. That one puts faults in the place of the network and shows from which byte on a request counts as sent. The others take the paths of `shirabe` and `shirabe-stand-in` from Cargo's variables and run them as a caller would. Only those in `tests/connection.rs` need a port, on 127.0.0.1, and one in `tests/edges.rs` tries to connect there. None sends anything to the provider. None is skipped on either system but the two cases named below as Linux only.
 
 | Test | What it shows |
 | --- | --- |
@@ -175,10 +241,14 @@ The tests use nothing of the library. They take the paths of `shirabe` and `shir
 | `tests/service.rs` | The service killed at work: `failed`, `interrupted`, and the look-up was called once; the same when the next start has a faulty setting. A waiting job starts after a restart. A second service stops and changes nothing. A sign of life is written again. `cancel` at work: `cost_final` false, then true. Cost above the limit: `failed`, `cost`. Time used up while the look-up reports nothing: `failed`, `time`, a late page is dropped, `cost_final` becomes true. A look-up that ignores the stop: the service ends by SIGABRT, and the next start settles the job. A damaged `working` job, mended while the service runs, is settled. A lost record, with jobs and without, and a lost `jobs/`: exit 78, and nothing is made anew. The running service cannot be dumped (Linux only: its `/proc/<pid>/environ` is closed to its owner, while that of another process of the test is open). The two service files hold the restart rules and the core size |
 | `tests/erasure.rs` | `forget` of a job that waits, works, is done: request and page are in no file of the folder, also after the service has settled the job and after a restart; a `new` left by a killed command is gone too. The numbers are still there |
 | `tests/recovery.rs` | A record without its newest key, or with one of another form: the service stops (exit 78), `ask` fails and nothing outside `jobs/` is touched. A record that names no job, or another one, while a job waits: `ask` is `busy` and the service stops until that job is forgotten, also when that comes about while it runs. A record lost or damaged in the middle of a look-up stops it too. A repeated `ask`, `cancel` or `forget` fails if `jobs/` cannot be synced. A job that the record no longer names once the service has the lock is not begun. `jobs/` closed to reading, at a start or while the service runs: exit 78. `jobs/` replaced by a link, or gone, while the service runs: it stops, and nothing behind the link changes. A cancelled job whose numbers were not the last ones, damaged and mended while the service runs, is settled, also when another job is the newest by then. The README's commands for a damaged file, run as they stand: broken off half-way they leave the damaged file in place, they put nothing into a folder or behind a link that stands there, and with a damaged `alive.json` the search names no whole job. An amount with too many decimals is unreadable, a zero included |
+| `tests/lookup.rs` | The look-up against a provider made of files: what each request holds, winding down by time and by cost, what is reserved and when it is on disk, what is counted after an answer, an error, a cut and a kill, what follows each kind of answer, the page with its sources, a page that tries to steer the model, and a missing or unfit key. The README's first values and its commands for the key are run as they stand there |
+| `tests/connection.rs` | The HTTP client against a listener of the test: path and headers, `cancel` and the time limit close the connection, no redirect is followed, no proxy is used, errors are told apart |
+| `tests/edges.rs` | Rare turns of the look-up: a call left open by an earlier answer and a result without its call are not sent back; a page left out like this is not counted among the sources; a kept text is the page once the search winds down; a number of searches from before the search does not count; a service that fails during a request leaves its reservation; a key file that is too long is refused; a provider that cannot be reached costs nothing |
 | `tests/outputs.rs` | Each command in each state this program can reach, compared with `tests/fixtures/outputs/*.json`. D, F and times are replaced by fixed values of the same type, since they differ on each run and F would hold a machine's path |
 
 - The shortest time limit is a full minute. The service code therefore takes the length of a minute, of the 60 s and of the 30 s from the program that runs it: `shirabe` always gives the real ones, the stand-in those in its files.
 - That an `ask` has passed its first checks is shown by its reading: the test sends more than a pipe can hold and keeps stdin open.
 - The held lock shows that no `ask` gets past it. It cannot prove that both calls have reached it; the many rounds are there for that.
-- The outputs for the state `question` and the reasons `no_answer` and `provider_limit` cannot come up yet. Issues 2 and 3 add theirs.
+- The outputs for the state `question` and the reason `no_answer` cannot come up yet. Issue 3 adds them. Those for `provider_limit` and for pages cut or written early (`done-cut`, `done-early`) come from the stand-in provider, and the pages say so.
+- No test shows TLS to the real address, since that would send a request to the provider, nor that a real model does not obey a hostile page.
 - No test shows a real start by systemd or launchd, a start after a reboot, or the core size on macOS.

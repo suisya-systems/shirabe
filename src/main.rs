@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
-use shirabe::{NoLookUp, Pace};
+use shirabe::{Pace, Provider};
 
 fn main() -> ExitCode {
-    shirabe::main(NoLookUp, || Pace::REAL)
+    shirabe::main(Provider::new(), || Pace::REAL)
 }

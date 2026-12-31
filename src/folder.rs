@@ -137,6 +137,10 @@ impl Folder {
         &self.name
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn jobs(&self) -> PathBuf {
         self.path.join("jobs")
     }
