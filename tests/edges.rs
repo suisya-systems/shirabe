@@ -219,6 +219,63 @@ fn the_search_winds_down_when_another_one_does_not_fit() {
     }
 }
 
+/// An answer cut at `max_tokens` without text has ended its turn too, so the
+/// message that asks for another search counts after it as after `end_turn`.
+#[test]
+fn another_search_is_counted_alike_after_both_ends_of_an_answer() {
+    let used = Used(2000, 0, 0, 2000, 0);
+    // What another search needs, without and with the kept text's answer.
+    let without = 204_800;
+    let with = without + RATES.cost(LITTLE);
+    for stop_reason in ["end_turn", "max_tokens"] {
+        for (has_kept, needed) in [(false, without), (true, with)] {
+            for goes_on in [false, true] {
+                let case = format!("{stop_reason}, kept {has_kept}, goes on {goes_on}");
+                let cost = money(if goes_on { needed } else { needed - 1 });
+                let home = Home::new(programs()).with_provider();
+                let _service = home.serve();
+                let desk = home.desk();
+                let asked = Ask {
+                    cost: &cost,
+                    ..ask(K1)
+                };
+                home.ask(&desk, asked, REQUEST).job();
+                let mut number = 1;
+                let mut spent = RATES.cost(used);
+                if has_kept {
+                    home.wait_for_request(&desk, K1, number);
+                    let blocks = [search("s1"), refused("s1"), text("A tower, so far.")];
+                    home.answer_request(number, &answer("end_turn", &blocks, LITTLE));
+                    number += 1;
+                    spent += RATES.cost(LITTLE);
+                }
+                home.wait_for_request(&desk, K1, number);
+                home.answer_request(number, &answer(stop_reason, &[thinking("Hm.")], used));
+                // A kept text is the page without another request.
+                if goes_on || !has_kept {
+                    number += 1;
+                    let write_up = home.wait_for_request(&desk, K1, number);
+                    assert_eq!(write_up["tool_choice"], json!({"type": "none"}), "{case}");
+                    let blocks = [text("A tower, written up.")];
+                    home.answer_request(number, &answer("end_turn", &blocks, LITTLE));
+                    spent += RATES.cost(LITTLE);
+                }
+                let job = home.wait_for_end(&desk, K1);
+                let page = job["page"].as_str().unwrap_or_default();
+                let wanted = if has_kept && !goes_on {
+                    "A tower, so far."
+                } else {
+                    "A tower, written up."
+                };
+                assert!(page.starts_with(wanted), "{case}: {job}");
+                assert_eq!(page.contains(EARLY), !goes_on, "{case}: {job}");
+                assert_eq!(job["cost"], money(spent), "{case}");
+                assert_eq!(home.requests(), number, "{case}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_write_up_that_waited_past_the_winding_down_gives_way_to_a_kept_text() {
     let home = Home::new(programs()).with_provider();
