@@ -1,6 +1,7 @@
 //! The look-up: a conversation with the provider's model, which may search the
 //! web and fetch pages there, and what it may cost.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -539,18 +540,22 @@ fn blocks_of(mut message: Value) -> Vec<Block> {
 /// call, and without the thinking that then no longer stands where it was
 /// thought.
 fn closed(turn: &[Vec<Block>]) -> Vec<Vec<Block>> {
-    let is_there = |id: &Value, is_other: &dyn Fn(&Block) -> bool| {
-        id.is_string() && turn.iter().flatten().any(is_other)
-    };
+    // The provider sets no bound to the number of either.
+    let mut calls = HashSet::new();
+    let mut results = HashSet::new();
+    for block in turn.iter().flatten() {
+        if block.is_call() && !block.is_cut {
+            calls.extend(block.json["id"].as_str());
+        } else if block.is_result() {
+            results.extend(block.json["tool_use_id"].as_str());
+        }
+    }
+    let is_in = |ids: &HashSet<&str>, id: &Value| id.as_str().is_some_and(|id| ids.contains(id));
     let is_alone = |block: &Block| {
         if block.is_call() {
-            let id = &block.json["id"];
-            let is_its = |it: &Block| it.is_result() && it.json["tool_use_id"] == *id;
-            block.is_cut || !is_there(id, &is_its)
+            block.is_cut || !is_in(&results, &block.json["id"])
         } else if block.is_result() {
-            let id = &block.json["tool_use_id"];
-            let is_its = |it: &Block| it.is_call() && !it.is_cut && it.json["id"] == *id;
-            !is_there(id, &is_its)
+            !is_in(&calls, &block.json["tool_use_id"])
         } else {
             false
         }

@@ -6,7 +6,7 @@ mod common;
 
 use std::fs;
 
-use common::provider::{Used, answer, cited, error, found, text};
+use common::provider::{Used, answer, cited, error, found, results, search, text};
 use common::{Desk, Home, K1, K2, Out, REQUEST, Service, ask, programs};
 use serde_json::{Value, json};
 
@@ -99,6 +99,42 @@ fn a_great_many_sources_are_told_apart_in_time() {
     }
 }
 
+/// The same for the turn that a write-up is made from.
+#[test]
+fn a_great_many_results_are_matched_with_their_calls_in_time() {
+    let (home, desk, _service) = serve(TALK);
+    let mut blocks = vec![search("s1"), results("s1")];
+    blocks.extend((0..100_000).map(|it| results(&format!("unmatched-{it:06}"))));
+    // Small figures, so that only the number of results is large.
+    let used = Used(100, 20, 30, 40, 1);
+    let reply = answer("end_turn", &blocks, used);
+    home.steer("talk-replies/1", &format!("200\n{reply}"));
+    ask_talk(&home, &desk, K1).job();
+    let job = home.wait_for_end(&desk, K1);
+    // The size counts each result, so no write-up fits any more.
+    assert_eq!(job["reason"], "cost", "{job}");
+}
+
+/// What is cut takes no time and leaves no trace.
+#[test]
+fn what_stands_after_the_most_characters_is_left_out() {
+    let source = |number: u32| found(&format!("https://example.com/{number}"), "A page");
+    let whole = "a".repeat(7999);
+    let parts = parts_of(&[
+        cited(&whole, &[source(1)]),
+        cited("bc", &[source(2)]),
+        cited("d", &[source(3)]),
+    ]);
+    let parts = parts.as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["text"], whole);
+    assert_eq!(parts[1]["text"], "b");
+    assert_eq!(
+        parts[1]["sources"][0]["web"]["address"],
+        "https://example.com/2"
+    );
+}
+
 #[test]
 fn an_address_with_a_malformed_host_is_no_source() {
     let good = [
@@ -107,6 +143,8 @@ fn an_address_with_a_malformed_host_is_no_source() {
         "https://[2001:db8::1]:443/a",
         "https://192.0.2.1/a?b:c",
         "https://灯台.example/a",
+        "https://example.com./a",
+        "https://example.com:/a",
     ];
     let bad = [
         "https://example.com:bad/",
@@ -115,6 +153,10 @@ fn an_address_with_a_malformed_host_is_no_source() {
         "https://[broken]/",
         "https://[2001:db8::1]x/",
         "https://exam|ple.com/",
+        "https://.../",
+        "https://./",
+        "https://example..com/",
+        "https://.example.com/",
     ];
     let block = |address: &&str| cited("A tower.", &[found(address, "A page")]);
     let parts = parts_of(&good.iter().map(block).collect::<Vec<_>>());

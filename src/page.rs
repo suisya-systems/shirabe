@@ -224,11 +224,18 @@ fn is_host_with_port(site: &str) -> bool {
         };
         // Not only ASCII: a name may stand there in its own script.
         let is_forbidden = |it: char| it.is_ascii() && !it.is_ascii_alphanumeric();
-        let is_name = !host.is_empty() && !host.replace(['.', '-', '_'], "").contains(is_forbidden);
-        (is_name, port)
+        let is_label = |label: &str| {
+            !label.is_empty() && !label.replace(['-', '_'], "").contains(is_forbidden)
+        };
+        // One dot may stand at the end, for the root of all names.
+        let name = host.strip_suffix('.').unwrap_or(host);
+        (name.split('.').all(is_label), port)
     };
-    let is_port = |port: &str| port.bytes().all(|it| it.is_ascii_digit());
-    is_host && port.is_none_or(|port| is_port(port) && port.parse::<u16>().is_ok())
+    // A colon with nothing after it stands for the usual port.
+    let is_port = |port: &str| {
+        port.is_empty() || port.bytes().all(|it| it.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    };
+    is_host && port.is_none_or(is_port)
 }
 
 /// The address as it is, or the site alone when it is too long. `None` when it

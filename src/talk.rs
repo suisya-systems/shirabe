@@ -430,15 +430,9 @@ impl Conversation<'_> {
             .into_iter()
             .map(|(label, _)| label)
             .collect();
-        let mut parts = parts(texts, &handed);
         let most = usize::try_from(self.order.characters).unwrap_or(usize::MAX);
-        let mut left = most;
-        for part in &mut parts {
-            part.text = beginning(&part.text, left).into();
-            left -= length(&part.text);
-        }
-        parts.retain(|part| !part.text.is_empty());
-        if left == 0 {
+        let (parts, is_full) = parts(texts, &handed, most);
+        if is_full {
             self.met.insert(Met::Characters);
         }
         Reply {
@@ -509,16 +503,24 @@ fn body(asking: &TalkAsking, messages: &[Value], step: Step) -> Value {
 }
 
 /// Told apart by the provider's citations alone, never by what the text says.
-fn parts(texts: &[Value], handed: &[Handed]) -> Vec<Part> {
+/// Also whether the most characters were reached: nothing after them is read.
+fn parts(texts: &[Value], handed: &[Handed], most: usize) -> (Vec<Part>, bool) {
     let mut parts: Vec<Part> = Vec::new();
+    let mut left = most;
     for block in texts {
-        let text = block["text"].as_str().unwrap_or_default();
-        if text.trim().is_empty() {
+        if left == 0 {
+            break;
+        }
+        let whole = block["text"].as_str().unwrap_or_default();
+        let text = beginning(whole, left);
+        if whole.trim().is_empty() {
             if let Some(before) = parts.last_mut() {
                 before.text.push_str(text);
+                left -= length(text);
             }
             continue;
         }
+        left -= length(text);
         let mut sources = Vec::new();
         // The provider sets no bound to their number.
         let mut seen = HashSet::new();
@@ -545,7 +547,7 @@ fn parts(texts: &[Value], handed: &[Handed]) -> Vec<Part> {
             }),
         }
     }
-    parts
+    (parts, left == 0)
 }
 
 /// What a citation leads to: a text that was handed over, or a web page.
