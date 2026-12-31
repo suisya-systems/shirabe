@@ -224,9 +224,13 @@ impl Conversation<'_> {
             Kind::WriteUp { .. } => for_write_up(asking, size),
             Kind::First | Kind::Search => for_search(asking, size),
         };
-        let search = self.spent.plus(for_search(asking, size));
-        if kind.ends_with_the_search() && search > self.order.limits.cost {
-            return Err(No::TooMuch);
+        if let Kind::WriteUp { is_early: false } = kind {
+            // The search that could be sent in its place has its own message.
+            let on = user(SEARCH_ON).to_string().len() as u128;
+            let size = size.saturating_sub(added as u128).saturating_add(on);
+            if self.spent.plus(for_search(asking, size)) > self.order.limits.cost {
+                return Err(No::TooMuch);
+            }
         }
         let until = if kind.ends_with_the_search() {
             self.order.winds_down

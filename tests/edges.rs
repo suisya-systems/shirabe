@@ -183,11 +183,16 @@ fn a_kept_text_is_the_page_once_the_search_winds_down() {
 #[test]
 fn the_search_winds_down_when_another_one_does_not_fit() {
     let used = Used(2000, 0, 0, 2000, 0);
-    for has_kept in [true, false] {
+    // The last two are a millionth less than another search would need.
+    for (has_kept, cost) in [
+        (true, "0.16"),
+        (false, "0.16"),
+        (true, "0.206105"),
+        (false, "0.204799"),
+    ] {
         let home = Home::new(programs()).with_provider();
         let _service = home.serve();
         let desk = home.desk();
-        let cost = "0.16";
         home.ask(&desk, Ask { cost, ..ask(K1) }, REQUEST).job();
         let mut number = 1;
         if has_kept {
