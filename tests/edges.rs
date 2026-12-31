@@ -1,13 +1,18 @@
 //! Rare turns of the look-up: tool calls that stay open over several answers, a
-//! key file that is too long, and a provider that cannot be reached.
+//! text that is kept until the search winds down, a service that fails during a
+//! request, a key file that is too long, and a provider that cannot be reached.
 
 mod common;
 
+use std::fs;
+use std::thread;
+use std::time::Duration;
+
 use common::provider::{
-    RATES, Used, WRONG_PAGE, answer, answer_cut_in_a_call, money, results, search, text, thinking,
-    write_private,
+    EARLY, RATES, Used, WRONG_PAGE, answer, answer_cut_in_a_call, cited, fetch, fetched, money,
+    read, refused, results, search, settings, text, thinking, write_private,
 };
-use common::{Ask, Desk, Home, K1, REQUEST, ask, programs};
+use common::{Ask, Desk, Home, K1, REQUEST, ask, programs, replace};
 use serde_json::{Value, json};
 
 const LITTLE: Used = Used(100, 20, 30, 40, 0);
@@ -89,6 +94,113 @@ fn a_result_without_its_call_is_left_out_with_the_thinking_after_it() {
         &[answer("max_tokens", &blocks, LITTLE)],
         &[vec![text("I look."), text("On.")]],
     );
+}
+
+#[test]
+fn a_call_left_open_is_left_out_before_the_search_goes_on_too() {
+    let home = Home::new(programs()).with_provider();
+    let _service = home.serve();
+    let desk = home.desk();
+    home.ask(&desk, ask(K1), REQUEST).job();
+    let answers = [
+        answer("pause_turn", &[text("I look."), search("s1")], LITTLE),
+        answer("end_turn", &[search("s2"), refused("s2")], LITTLE),
+    ];
+    for (at, answer) in answers.iter().enumerate() {
+        home.wait_for_request(&desk, K1, at + 1);
+        home.answer_request(at + 1, answer);
+    }
+    let on = home.wait_for_request(&desk, K1, 3);
+    assert!(on.get("tool_choice").is_none());
+    let messages = on["messages"].as_array().unwrap();
+    assert_eq!(messages[1]["content"], json!([text("I look.")]));
+    let second = json!([search("s2"), refused("s2")]);
+    assert_eq!(messages[2]["content"], second);
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(messages.len(), 4);
+}
+
+/// The provider counts the documents that it is sent.
+#[test]
+fn a_page_that_was_left_out_is_not_counted_among_the_sources() {
+    let home = Home::new(programs()).with_provider();
+    let _service = home.serve();
+    let desk = home.desk();
+    home.ask(&desk, ask(K1), REQUEST).job();
+    home.wait_for_request(&desk, K1, 1);
+    let there = "https://example.com/there";
+    let blocks = [
+        fetched("nobody", "https://example.com/gone", "1"),
+        fetch("f1", there),
+        fetched("f1", there, "2"),
+    ];
+    home.answer_request(1, &answer("max_tokens", &blocks, LITTLE));
+    home.wait_for_request(&desk, K1, 2);
+    let blocks = [cited("A tower.", &[read(0, "A page")])];
+    home.answer_request(2, &answer("end_turn", &blocks, LITTLE));
+    let job = home.wait_for_end(&desk, K1);
+    let page = job["page"].as_str().unwrap();
+    assert!(page.ends_with(&format!("[1] A page {there}")), "{page}");
+}
+
+#[test]
+fn a_kept_text_is_the_page_once_the_search_winds_down() {
+    // By cost, and by time.
+    for used in [Used(10_000, 0, 0, 10_000, 0), LITTLE] {
+        let is_slow = used.0 == LITTLE.0;
+        let home = Home::new(programs()).with_provider();
+        home.steer("minute-ms", "5000");
+        let percent = if is_slow { "25" } else { "4" };
+        home.set(&settings(&[("wind_down_percent", percent)]));
+        let _service = home.serve();
+        let desk = home.desk();
+        let ask = Ask {
+            minutes: if is_slow { "4" } else { "60" },
+            cost: "5.00",
+            ..ask(K1)
+        };
+        home.ask(&desk, ask, REQUEST).job();
+        home.wait_for_request(&desk, K1, 1);
+        let blocks = [search("s1"), refused("s1"), text("A tower, so far.")];
+        home.answer_request(1, &answer("end_turn", &blocks, LITTLE));
+        home.wait_for_request(&desk, K1, 2);
+        if is_slow {
+            // The search winds down 5 s after the job has begun.
+            thread::sleep(Duration::from_millis(5100));
+        }
+        home.answer_request(2, &answer("end_turn", &[thinking("Hm.")], used));
+        let job = home.wait_for_end(&desk, K1);
+        let page = job["page"].as_str().unwrap_or_default();
+        assert!(page.starts_with("A tower, so far."), "{job}");
+        assert!(page.contains(EARLY));
+        assert_eq!(job["cost"], money(RATES.cost(LITTLE) + RATES.cost(used)));
+        assert_eq!(home.requests(), 2);
+    }
+}
+
+#[test]
+fn a_service_that_fails_during_a_request_leaves_its_reservation() {
+    let home = Home::new(programs()).with_provider();
+    home.steer("pulse-ms", "100");
+    let service = home.serve();
+    let desk = home.desk();
+    home.ask(&desk, ask(K1), REQUEST).job();
+    home.wait_for_request(&desk, K1, 1);
+    let record = home.folder().join("record.json");
+    let whole = fs::read(&record).unwrap();
+    replace(&record, b"{");
+    let ended = service.wait();
+    assert_eq!(ended.status.code(), Some(78), "{}", ended.log);
+    let on_disk = home.job_on_disk(K1);
+    assert_eq!(on_disk["cost_final"], false);
+    assert_eq!(on_disk["reserved"], home.reserved(1));
+
+    replace(&record, &whole);
+    let _service = home.serve();
+    let job = home.show(&desk, K1).job();
+    assert_eq!(job["reason"], "interrupted");
+    assert_eq!(job["cost"], home.reserved(1));
+    assert_eq!(job["cost_final"], true);
 }
 
 /// No job is given, so that even a wrong program would send nothing.

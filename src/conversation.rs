@@ -88,7 +88,6 @@ impl LookUp for Provider {
             last: None,
             size: None,
             spent: Amount::ZERO,
-            fetched: Vec::new(),
             kept: None,
         }
         .run()
@@ -131,8 +130,6 @@ struct Conversation<'a> {
     /// Tokens of the conversation, by the last request and its answer.
     size: Option<u128>,
     spent: Amount,
-    /// The addresses of the pages fetched so far.
-    fetched: Vec<String>,
     /// The text of an answer after which the search went on.
     kept: Option<Draft>,
 }
@@ -165,8 +162,6 @@ impl Conversation<'_> {
                     });
                 }
             };
-            self.fetched
-                .extend(answer.blocks.iter().filter_map(address));
             let draft = self.draft(&answer);
             let has_ended = answer.stop_reason == "end_turn";
             let has_text_to_end_with = has_ended || draft.is_cut;
@@ -192,7 +187,11 @@ impl Conversation<'_> {
             } else if has_text_to_end_with && draft.has_text() {
                 return Ok(page(&draft, false));
             } else if has_text_to_end_with {
-                Kind::WriteUp { is_early: false }
+                let is_early = self.is_time_to_wind_down();
+                if is_early && let Some(kept) = &self.kept {
+                    return Ok(page(kept, true));
+                }
+                Kind::WriteUp { is_early }
             } else if answer.stop_reason == "pause_turn" {
                 Kind::Search
             } else {
@@ -273,18 +272,24 @@ impl Conversation<'_> {
     /// since the newest answer.
     fn messages_for(&self, kind: Kind) -> Result<(Vec<Value>, usize), No> {
         let mut messages = self.messages.clone();
-        let mut has_turn_ended = false;
+        let text = match kind {
+            Kind::WriteUp { .. } => Some(WRITE_UP),
+            Kind::Search if self.last.as_ref().is_some_and(|last| last.has_ended) => {
+                Some(SEARCH_ON)
+            }
+            Kind::First | Kind::Search => None,
+        };
         if let Some(last) = &self.last {
-            has_turn_ended = last.has_ended;
             let mut turn = vec![last.blocks.clone()];
-            if let Kind::WriteUp { .. } = kind {
+            if text.is_some() {
                 // Its turn may have begun with answers that were paused.
                 while let Some(paused) = messages.pop_if(|it| it["role"] == "assistant") {
                     turn.insert(0, blocks_of(paused));
                 }
                 turn = closed(&turn);
             }
-            if !turn.iter().flatten().all(|block| block.is_whole) {
+            let can_be_sent = |block: &Block| block.is_whole && !block.is_cut;
+            if !turn.iter().flatten().all(can_be_sent) {
                 return Err(No::Failed(failed("it sent what cannot be sent back")));
             }
             for blocks in turn.into_iter().filter(|blocks| !blocks.is_empty()) {
@@ -292,11 +297,6 @@ impl Conversation<'_> {
                 messages.push(json!({"role": "assistant", "content": content}));
             }
         }
-        let text = match kind {
-            Kind::WriteUp { .. } => Some(WRITE_UP),
-            Kind::Search if has_turn_ended => Some(SEARCH_ON),
-            Kind::First | Kind::Search => None,
-        };
         let mut added = 0;
         if let Some(text) = text {
             let message = user(text);
@@ -361,7 +361,16 @@ impl Conversation<'_> {
                 .filter(|block| block.kind() == "text")
                 .map(|block| block.json.clone())
                 .collect(),
-            fetched: self.fetched.clone(),
+            // A citation names a page by its place among those in the
+            // conversation, so one that was left out does not count.
+            fetched: self
+                .messages
+                .iter()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .chain(blocks.iter().map(|block| &block.json))
+                .filter_map(address)
+                .collect(),
             is_cut: answer.stop_reason == "max_tokens",
         }
     }
@@ -488,9 +497,9 @@ fn is_refused(block: &Block) -> bool {
 }
 
 /// The address of a page that was fetched. An error brings none.
-fn address(block: &Block) -> Option<String> {
-    let content = &block.json["content"];
-    if block.kind() != "web_fetch_tool_result" || content["type"] != "web_fetch_result" {
+fn address(block: &Value) -> Option<String> {
+    let content = &block["content"];
+    if block["type"] != "web_fetch_tool_result" || content["type"] != "web_fetch_result" {
         return None;
     }
     Some(content["url"].as_str().unwrap_or_default().into())
