@@ -27,9 +27,10 @@ pub trait Connection {
 }
 
 pub enum Sent {
-    /// Nothing of the request left this machine.
+    /// Not a byte of its body left this machine. The headers may have, but they
+    /// ask the model nothing, so nothing can be billed.
     Not,
-    /// It left, and no answer began.
+    /// Its body left, or a part of it, and no answer began.
     Broken,
     Answered {
         status: u16,
@@ -123,7 +124,8 @@ impl Connection for Open {
     }
 }
 
-/// The body of a request. It is read only once there is a connection.
+/// The body of a request. It is read only once there is a connection and the
+/// headers have gone out over it.
 struct Told<'a> {
     rest: &'a [u8],
     has_begun: bool,

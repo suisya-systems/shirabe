@@ -1,5 +1,6 @@
 //! The resident service: one job at a time, and a sign of life.
 
+use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -59,9 +60,13 @@ enum Never {}
 fn run(home: &Path, look_up: Arc<dyn LookUp>, pace: Pace) -> Result<Never, End> {
     let folder = Folder::make(home)?;
     // Before anything is written, so that a second service changes nothing.
-    let Some(_serving) = folder.serving()? else {
+    let Some(serving) = folder.serving()? else {
         return Err(End::Taken);
     };
+    // Held until the process is gone, not until this function returns: a look-up
+    // may still have a request under way then, and the next service would settle
+    // its job.
+    mem::forget(serving);
     let settings = start(&folder, home)?;
     if let Some(remark) = look_up.remark(folder.path()) {
         eprintln!("shirabe: {remark}");

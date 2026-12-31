@@ -106,7 +106,7 @@ shirabe sends the key to `https://api.anthropic.com` and to nowhere else. No set
 Before each request shirabe works out the most it may cost, writes that down, and sends the request only if it fits into what is left of the job's cost. After the answer the real cost takes its place, by the provider's own count of tokens and searches and your `prices`.
 
 - With the first values above, the first request of a short question reserves about 0.88 USD. **A job with a cost of less than about 0.89, more for a longer question, sends nothing and ends as `failed`, `cost`, at cost 0.** One with 1.00 gets one request that searches, and then its page; one with 5.00 gets more. The real cost should be well below what is reserved. Smaller values for `request_searches`, `request_fetches`, `page_tokens` and `answer_tokens` reserve less.
-- **It is an estimate, not a ceiling.** The provider does not say how large search results are, and `page_tokens` does not hold for a PDF. So a job can pass its limit by part of one request.
+- **It is an estimate, not a ceiling.** The provider does not say how large search results are, `page_tokens` does not hold for a PDF, and the model may try more often to search beyond `request_searches` than shirabe reckons with. So a job can pass its limit by part of one request.
 - A request that was cut off, by `cancel`, by the time limit or by a restart, counts with all that was reserved for it, since nobody can say what it really cost.
 - A request that is under way when `wind_down_percent` is reached runs on; only the next one no longer searches.
 

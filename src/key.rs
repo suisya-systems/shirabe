@@ -40,9 +40,11 @@ impl Key {
             return Err("the key is open to others than its owner".into());
         }
         let mut bytes = Vec::new();
-        file.take(MOST)
-            .read_to_end(&mut bytes)
-            .map_err(unreadable)?;
+        // One more, so that a longer file is not taken for its beginning.
+        let read = file.take(MOST + 1).read_to_end(&mut bytes);
+        if read.map_err(unreadable)? as u64 > MOST {
+            return Err("the key is too long for one".into());
+        }
         Key::from_line(&bytes).ok_or_else(|| "the key is not one line of visible ASCII".into())
     }
 

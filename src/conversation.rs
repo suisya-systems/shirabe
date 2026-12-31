@@ -276,14 +276,18 @@ impl Conversation<'_> {
         let mut has_turn_ended = false;
         if let Some(last) = &self.last {
             has_turn_ended = last.has_ended;
-            let blocks = match kind {
-                Kind::WriteUp { .. } => closed(&messages, &last.blocks),
-                Kind::First | Kind::Search => last.blocks.clone(),
-            };
-            if !blocks.iter().all(|block| block.is_whole) {
+            let mut turn = vec![last.blocks.clone()];
+            if let Kind::WriteUp { .. } = kind {
+                // Its turn may have begun with answers that were paused.
+                while let Some(paused) = messages.pop_if(|it| it["role"] == "assistant") {
+                    turn.insert(0, blocks_of(paused));
+                }
+                turn = closed(&turn);
+            }
+            if !turn.iter().flatten().all(|block| block.is_whole) {
                 return Err(No::Failed(failed("it sent what cannot be sent back")));
             }
-            if !blocks.is_empty() {
+            for blocks in turn.into_iter().filter(|blocks| !blocks.is_empty()) {
                 let content: Vec<_> = blocks.into_iter().map(|block| block.json).collect();
                 messages.push(json!({"role": "assistant", "content": content}));
             }
@@ -424,42 +428,57 @@ fn body(asking: &Asking, messages: &[Value], kind: Kind) -> Value {
     body
 }
 
-/// The newest answer in a form that a user message may follow: without calls
-/// that have no result or were cut off, and without the thinking that then no
-/// longer stands where it was thought.
-fn closed(before: &[Value], blocks: &[Block]) -> Vec<Block> {
-    let answered = |call: &Block| {
-        let id = &call.json["id"];
-        id.is_string()
-            && blocks
-                .iter()
-                .any(|it| it.is_result() && it.json["tool_use_id"] == *id)
+/// The blocks of an answer that was sent back before, so they are whole.
+fn blocks_of(mut message: Value) -> Vec<Block> {
+    let Value::Array(content) = message["content"].take() else {
+        return Vec::new();
     };
-    let mut kept: Vec<Block> = Vec::new();
-    let mut has_left_out = false;
-    for block in blocks {
-        let is_open = block.is_call() && (block.is_cut || !answered(block));
-        if is_open || block.is_blank_text() || (has_left_out && block.is_thinking()) {
-            has_left_out = true;
-        } else {
-            kept.push(block.clone());
-        }
-    }
-    // A result whose call is in none of the messages cannot stand there.
-    kept.retain(|block| {
-        !block.is_result() || {
+    let whole = |json| Block {
+        json,
+        is_whole: true,
+        is_cut: false,
+    };
+    content.into_iter().map(whole).collect()
+}
+
+/// The answers of one turn in a form that a user message may follow: without
+/// calls that have no result or were cut off, without results that have no such
+/// call, and without the thinking that then no longer stands where it was
+/// thought.
+fn closed(turn: &[Vec<Block>]) -> Vec<Vec<Block>> {
+    let is_there = |id: &Value, is_other: &dyn Fn(&Block) -> bool| {
+        id.is_string() && turn.iter().flatten().any(is_other)
+    };
+    let is_alone = |block: &Block| {
+        if block.is_call() {
+            let id = &block.json["id"];
+            let is_its = |it: &Block| it.is_result() && it.json["tool_use_id"] == *id;
+            block.is_cut || !is_there(id, &is_its)
+        } else if block.is_result() {
             let id = &block.json["tool_use_id"];
-            let is_its = |it: &Value| it["id"] == *id;
-            blocks.iter().any(|it| it.is_call() && is_its(&it.json))
-                || before
-                    .iter()
-                    .filter_map(|message| message["content"].as_array())
-                    .flatten()
-                    .any(is_its)
+            let is_its = |it: &Block| it.is_call() && !it.is_cut && it.json["id"] == *id;
+            !is_there(id, &is_its)
+        } else {
+            false
         }
-    });
-    while kept.last().is_some_and(Block::is_thinking) {
-        kept.pop();
+    };
+    let mut has_left_out = false;
+    let mut stays = |block: &&Block| {
+        let goes =
+            is_alone(block) || block.is_blank_text() || (has_left_out && block.is_thinking());
+        has_left_out |= goes;
+        !goes
+    };
+    let mut kept: Vec<Vec<Block>> = Vec::new();
+    for blocks in turn {
+        kept.push(blocks.iter().filter(&mut stays).cloned().collect());
+    }
+    // No thinking may be the last that stays.
+    for blocks in kept.iter_mut().rev() {
+        while blocks.pop_if(|block| block.is_thinking()).is_some() {}
+        if !blocks.is_empty() {
+            break;
+        }
     }
     kept
 }

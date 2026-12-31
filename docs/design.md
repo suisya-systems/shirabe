@@ -175,9 +175,9 @@ What follows an answer; the first row that fits holds. "Text" is the text after 
 | `pause_turn` | The answer is sent back as it came, and the turn goes on |
 | Anything else, `refusal` included | `failed`, `error` |
 
-- **A write-up** is one request with the message "write the page now", `tool_choice` `none` and effort `low`, so that thinking is less likely to use up `max_tokens`. One without text ends the job as `failed`, `error`. Before it, calls without a result, calls that were cut off, blank texts and the thinking that then no longer stands where it was thought are left out of the newest answer: the provider refuses a user message after an open call.
+- **A write-up** is one request with the message "write the page now", `tool_choice` `none` and effort `low`, so that thinking is less likely to use up `max_tokens`. One without text ends the job as `failed`, `error`. Before it, calls without a result, calls that were cut off, results without a call, blank texts and the thinking that then no longer stands where it was thought are left out of the answers since the last user message: the provider refuses a user message after an open call.
 - **Winding down.** Before each request but the first: once cost or time has reached `wind_down_percent` of the job's limit, or a request that searches no longer fits into the cost, nothing more is searched. A kept text is then the page; else a write-up is sent if it fits; else `failed`, `cost`. The page says that it was written early. Time is looked at again under the lock and just before sending. A request already under way runs on.
-- Earlier messages, the `system` text and the tools never change, since the provider checks thinking blocks against them. The one cache marker moves to the last user message.
+- But for what a write-up leaves out, earlier messages never change, nor do the `system` text and the tools, since the provider checks thinking blocks against them. The one cache marker moves to the last user message.
 - No request is tried again.
 
 ### The page
@@ -201,7 +201,7 @@ What follows an answer; the first row that fits holds. "Text" is the text after 
 | --- | --- |
 | Made | Before each request, by the service under the lock, if `cost` and it fit into the limit. The look-up sends only once it is on disk |
 | Given back | The time for sending passed in between |
-| Replaced by the cost | An answer came whole. An HTTP 4xx and a connection that never came about cost nothing |
+| Replaced by the cost | An answer came whole. An HTTP 4xx costs nothing, nor does a request of which no byte of the body was sent |
 | Added to `cost` | The look-up returned without settling it, or the service was started again: the request was cut off by `cancel`, `forget`, time, an error or the end of the service, and nobody knows what it cost. This is one write with `cost_final` |
 
 - `cost_final` is true only when no request is under way and nothing is reserved.
@@ -230,7 +230,7 @@ What follows an answer; the first row that fits holds. "Text" is the text after 
 
 ## Tests
 
-The tests use nothing of the library. They take the paths of `shirabe` and `shirabe-stand-in` from Cargo's variables and run them as a caller would. Only those in `tests/connection.rs` need a port, on 127.0.0.1. None sends anything to the provider. None is skipped on either system but the two cases named below as Linux only.
+The tests use nothing of the library. They take the paths of `shirabe` and `shirabe-stand-in` from Cargo's variables and run them as a caller would. Only those in `tests/connection.rs` need a port, on 127.0.0.1, and one in `tests/edges.rs` tries to connect there. None sends anything to the provider. None is skipped on either system but the two cases named below as Linux only.
 
 | Test | What it shows |
 | --- | --- |
@@ -242,6 +242,7 @@ The tests use nothing of the library. They take the paths of `shirabe` and `shir
 | `tests/recovery.rs` | A record without its newest key, or with one of another form: the service stops (exit 78), `ask` fails and nothing outside `jobs/` is touched. A record that names no job, or another one, while a job waits: `ask` is `busy` and the service stops until that job is forgotten, also when that comes about while it runs. A record lost or damaged in the middle of a look-up stops it too. A repeated `ask`, `cancel` or `forget` fails if `jobs/` cannot be synced. A job that the record no longer names once the service has the lock is not begun. `jobs/` closed to reading, at a start or while the service runs: exit 78. `jobs/` replaced by a link, or gone, while the service runs: it stops, and nothing behind the link changes. A cancelled job whose numbers were not the last ones, damaged and mended while the service runs, is settled, also when another job is the newest by then. The README's commands for a damaged file, run as they stand: broken off half-way they leave the damaged file in place, they put nothing into a folder or behind a link that stands there, and with a damaged `alive.json` the search names no whole job. An amount with too many decimals is unreadable, a zero included |
 | `tests/lookup.rs` | The look-up against a provider made of files: what each request holds, winding down by time and by cost, what is reserved and when it is on disk, what is counted after an answer, an error, a cut and a kill, what follows each kind of answer, the page with its sources, a page that tries to steer the model, and a missing or unfit key. The README's first values and its commands for the key are run as they stand there |
 | `tests/connection.rs` | The HTTP client against a listener of the test: path and headers, `cancel` and the time limit close the connection, no redirect is followed, no proxy is used, errors are told apart |
+| `tests/edges.rs` | Rare turns of the look-up: a call left open by an earlier answer and a result without its call are not in a write-up; a key file that is too long is refused; a provider that cannot be reached costs nothing |
 | `tests/outputs.rs` | Each command in each state this program can reach, compared with `tests/fixtures/outputs/*.json`. D, F and times are replaced by fixed values of the same type, since they differ on each run and F would hold a machine's path |
 
 - The shortest time limit is a full minute. The service code therefore takes the length of a minute, of the 60 s and of the 30 s from the program that runs it: `shirabe` always gives the real ones, the stand-in those in its files.
