@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use common::provider::{
-    EARLY, RATES, Used, WRONG_PAGE, answer, answer_cut_in_a_call, cited, fetch, fetched, money,
-    read, refused, results, search, settings, text, thinking, write_private,
+    EARLY, RATES, Used, WRONG_PAGE, answer, answer_cut_in_a_call, answer_with, cited, fetch,
+    fetched, money, read, refused, results, search, settings, text, thinking, write_private,
 };
 use common::{Ask, Desk, Home, K1, REQUEST, ask, programs, replace};
 use serde_json::{Value, json};
@@ -322,6 +322,28 @@ fn a_service_that_fails_during_a_request_leaves_its_reservation() {
     assert_eq!(job["reason"], "interrupted");
     assert_eq!(job["cost"], home.reserved(1));
     assert_eq!(job["cost_final"], true);
+}
+
+/// At the start of the answer nothing has been searched yet.
+#[test]
+fn a_number_of_searches_from_before_the_search_does_not_count() {
+    for stop_reason in ["end_turn", "pause_turn"] {
+        let home = Home::new(programs()).with_provider();
+        let _service = home.serve();
+        let desk = home.desk();
+        home.ask(&desk, ask(K1), REQUEST).job();
+        home.wait_for_request(&desk, K1, 1);
+        let blocks = [search("s1"), results("s1"), text("A tower.")];
+        let mut last = LITTLE.json();
+        last.as_object_mut().unwrap().remove("server_tool_use");
+        let reply = answer_with(stop_reason, &blocks, &LITTLE.json(), &last);
+        home.answer_request(1, &reply);
+        let job = home.wait_for_end(&desk, K1);
+        assert_eq!(job["cost"], home.reserved(1), "{job}");
+        let is_whole = stop_reason == "end_turn";
+        assert_eq!(job["state"], if is_whole { "done" } else { "failed" });
+        assert_eq!(home.requests(), 1);
+    }
 }
 
 /// No job is given, so that even a wrong program would send nothing.

@@ -178,8 +178,11 @@ impl Reading {
                 }
                 let usage = &event["usage"];
                 self.count(usage);
-                // The one at the start of the message is only a beginning.
+                // At the start of the message these two are only a beginning:
+                // nothing has been written or searched yet.
                 self.output = usage["output_tokens"].as_u64().or(self.output);
+                let searches = &usage["server_tool_use"]["web_search_requests"];
+                self.searches = searches.as_u64().or(self.searches);
             }
             "message_stop" => return Ok(true),
             "error" => return Err(plain_name(&event["error"]["type"])),
@@ -196,7 +199,8 @@ impl Reading {
             .ok_or_else(|| "its answer cannot be read".into())
     }
 
-    /// The figures are cumulative, so a later one replaces an earlier one.
+    /// The input figures. They are cumulative, so a later one replaces an
+    /// earlier one.
     fn count(&mut self, usage: &Value) {
         for (name, figure) in [
             ("input_tokens", &mut self.input),
@@ -205,8 +209,6 @@ impl Reading {
         ] {
             *figure = usage[name].as_u64().or(*figure);
         }
-        let searches = &usage["server_tool_use"]["web_search_requests"];
-        self.searches = searches.as_u64().or(self.searches);
     }
 
     fn answer(self) -> Answer {
