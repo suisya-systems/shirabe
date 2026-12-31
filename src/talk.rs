@@ -397,7 +397,11 @@ impl Conversation<'_> {
         self.messages = messages;
         self.last = None;
 
-        let answer = self.way.exchange(&body).map_err(No::Failed)?;
+        let answer = self.way.exchange(&body).map_err(|reason| {
+            // Why, and whether it cost anything, is not known here.
+            eprintln!("shirabe: talk request: estimate {estimate}, no whole answer");
+            No::Failed(reason)
+        })?;
         let cost = match &answer.usage {
             Some(usage) => cost(&asking.prices, usage),
             None => estimate,

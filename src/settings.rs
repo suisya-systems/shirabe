@@ -195,15 +195,29 @@ pub fn read_talk(path: &Path) -> Read<TalkSettings> {
     find(path, read_at_once(path), &TALK_NAMES, |found| found.talk())
 }
 
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
+/// As the C library has it for each system.
+const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
+    0x0004
+} else if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6"
+)) {
+    0x0080
+} else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+    0x4000
+} else {
+    0o4000
+};
+
+/// Far above any use. Without it a huge file could use up the memory.
+const MOST_BYTES: u64 = 64 * 1024;
 
 /// Reads a plain file. Anything else, such as a pipe that nobody writes to,
 /// would hold up the start of the service, and the look-ups with it.
 fn read_at_once(path: &Path) -> io::Result<String> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NONBLOCK)
         .open(path)?;
@@ -211,9 +225,12 @@ fn read_at_once(path: &Path) -> io::Result<String> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("it is no plain file"));
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(text)
+    let mut bytes = Vec::new();
+    file.take(MOST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MOST_BYTES {
+        return Err(io::Error::other("it is too long"));
+    }
+    String::from_utf8(bytes).map_err(|_| io::Error::other("it is not UTF-8"))
 }
 
 fn find<T>(

@@ -196,7 +196,7 @@ What follows an answer; the first row that fits holds. "Text" is the text after 
 - One line of visible ASCII in the plain file `key`, open to its owner alone. Else no request is sent, the job ends `failed`, `error`, cost 0, and stderr says why, as it does at the start.
 - It goes into the header `x-api-key` and nowhere else; its type can neither be printed nor written as JSON.
 - The address is a constant. No setting, argument, variable or file changes it; proxies from the environment and redirects are off, and only HTTPS is spoken. Only the stand-in can take another address, a port of 127.0.0.1, and it opens no key file.
-- stderr gets the HTTP status and the name of the provider's error, never its message.
+- stderr gets the HTTP status and the name of the provider's error if it is one of those in its documents, never another name and never its message.
 
 ### Reserving and counting
 
@@ -259,7 +259,7 @@ What does not fit ends the question as `failed` with the first of `time`, `cost`
 - The estimate is the look-up's without fetches. The size of the first request is `fixed_tokens` and `tokens_per_character` for each character of the texts and their labels; bytes, as in the look-up, would be too much for Japanese. An estimate must fit into what is left of the question's cost and of the month.
 - **A limit on starting, not a ceiling.** An answer that has passed the cost is handed on and says so in `met`, while a look-up fails.
 - What the month has used is stored nowhere. Under the lock, before each reservation and at the end, the service adds up the files of all other talk questions with the same month and currency, and the question at work from memory. So `forget` and a restart change nothing in it, and a damaged file counts again once it is mended.
-- The log gets one line for each request: estimate, cost, the four counts of tokens, searches, and why it stopped, in one of the program's own words.
+- The log gets one line for each request: estimate, cost, the four counts of tokens, searches, and why it stopped, in one of the program's own words. Without a whole answer the line has the estimate alone; what is counted then is in the job's `cost`.
 
 ### Beside a look-up
 
@@ -269,7 +269,7 @@ What does not fit ends the question as `failed` with the first of `time`, `cost`
 
 ## The settings
 
-- The talk has a file of its own, so that no fault in it, not even broken TOML, reaches the look-ups. Its 17 settings go by the rules below, but a fault turns the talk off and stops nothing: the record and the log name it. The file is opened without waiting and must be a plain one, so a pipe there cannot hold up the start.
+- The talk has a file of its own, so that no fault in it, not even broken TOML, reaches the look-ups. Its 17 settings go by the rules below, but a fault turns the talk off and stops nothing: the record and the log name it. The file is opened without waiting and must be a plain one, so a pipe there cannot hold up the start. Above 64 KiB it counts as unreadable.
 - A bare number or string in TOML: `most_minutes = 60`, `most_cost = 5.00`, `currency = "USD"`, `prices.input = 4.00`. No value and no default stands in the code; the first values stand in the README alone.
 - The ceilings are `most_minutes`, `most_cost`, `most_wait_hours` and `currency`; they alone are in the record. The look-up has `wind_down_percent` (1 to 99), `model`, the five `prices`, `request_searches`, `request_fetches`, `page_tokens` and `answer_tokens`. The prices are in `currency`: four for 1,000,000 tokens, `prices.search` for 1,000 searches.
 - The service writes the values it started with into the record, and the commands go by those. A change takes effect when the service is started again.
@@ -295,6 +295,7 @@ But for one in `src/connection.rs`, the tests use nothing of the library. That o
 | `tests/connection.rs` | The HTTP client against a listener of the test: path and headers, `cancel` and the time limit close the connection, no redirect is followed, no proxy is used, errors are told apart |
 | `tests/edges.rs` | Rare turns of the look-up: a call left open by an earlier answer and a result without its call are not sent back; a page left out like this is not counted among the sources; a kept text is the page once the search winds down; a number of searches from before the search does not count; a service that fails during a request leaves its reservation; a key file that is too long is refused; a provider that cannot be reached costs nothing |
 | `tests/outputs.rs` | Each command in each state this program can reach, compared with `tests/fixtures/outputs/*.json`. D, F and times are replaced by fixed values of the same type, since they differ on each run and F would hold a machine's path |
+| `tests/talk_edges.rs` | Rare cases of the talk: an error whose name is not in the provider's documents leaves no word of it in the log; settings that are far too long turn the talk off while look-ups go on |
 | `tests/talk_kind.rs` | The talk, against a provider made of files. A call of any other tool, at the provider or here, is never run: programs named `makiba`, `gh`, `git` and `curl` stand ready and leave no trace. What is handed over goes out as material and counts with its labels. Parts and sources. Each limit at two values, and `met` for each. The month over `forget`, a restart, another currency and a file mended in between. Both kinds side by side. Each fault of `talk.toml` turns the talk off while look-ups go on. The log holds no word of the provider's. What the README gives as values, and as the line for a damaged file, is run as it stands. The outputs are compared with `tests/fixtures/outputs-talk/*.json` |
 
 - The shortest time limit is a full minute. The service code therefore takes the length of a minute, of the 60 s and of the 30 s from the program that runs it: `shirabe` always gives the real ones, the stand-in those in its files.
