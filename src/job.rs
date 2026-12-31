@@ -44,8 +44,12 @@ pub struct Job {
     pub taken: bool,
     pub answered: Option<String>,
     pub worked_seconds: u64,
+    /// Settled cost alone.
     pub cost: Amount,
     pub cost_final: bool,
+    /// The most that the request under way may cost. In no answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserved: Option<Amount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,6 +69,7 @@ impl Job {
             worked_seconds: 0,
             cost: Amount::ZERO,
             cost_final: false,
+            reserved: None,
             limits: Some(limits),
             request: Some(request),
             page: None,
@@ -81,6 +86,7 @@ impl Job {
             worked_seconds: 0,
             cost: Amount::ZERO,
             cost_final: true,
+            reserved: None,
             limits: None,
             request: None,
             page: None,
@@ -143,12 +149,16 @@ impl Job {
         self.state = state;
     }
 
-    /// For a job that no look-up is at work on. True when it changed.
+    /// For a job that no look-up is at work on. True when it changed. What a
+    /// request that was cut off really cost nobody knows: its reservation counts.
     pub fn settle(&mut self) -> bool {
         if self.state == State::Working {
             self.fail(Reason::Interrupted);
         } else if !self.has_ended() || self.cost_final {
             return false;
+        }
+        if let Some(reserved) = self.reserved.take() {
+            self.cost = self.cost.plus(reserved);
         }
         self.cost_final = true;
         true

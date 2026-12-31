@@ -38,6 +38,20 @@ impl Amount {
             .and_then(|whole| whole.checked_add(millionths));
         Some(amount.map_or(Amount::TOO_LARGE, Amount))
     }
+
+    pub fn millionths(self) -> u64 {
+        self.0
+    }
+
+    pub fn from_millionths(millionths: Option<u128>) -> Amount {
+        millionths
+            .and_then(|it| u64::try_from(it).ok())
+            .map_or(Amount::TOO_LARGE, Amount)
+    }
+
+    pub fn plus(self, other: Amount) -> Amount {
+        Amount(self.0.saturating_add(other.0))
+    }
 }
 
 pub fn is_digits(text: &str) -> bool {

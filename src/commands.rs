@@ -59,7 +59,7 @@ pub fn run(command: Command) -> Result<String, Stopped> {
         let record = folder.record()?;
         Ok((folder, record))
     };
-    let (folder, record) = open()?;
+    let (mut folder, mut record) = open()?;
     let said = match command {
         Command::Serve => return Err(Stopped::Failed("the service is no command".into())),
         Command::Who => Said::Most(ceilings(&record)?.clone()),
@@ -80,8 +80,13 @@ pub fn run(command: Command) -> Result<String, Stopped> {
                 let request = text_on_stdin()?;
                 let lock = folder.lock()?;
                 // The caller may have been slow: look at everything again.
-                let (now, mut record) = open()?;
-                if !is_here(&now, &record) {
+                let (now, now_record) = open()?;
+                let is_still_here = is_here(&now, &now_record);
+                record = now_record;
+                if !is_still_here {
+                    drop(lock);
+                    // The answer names the desk that is there now.
+                    folder = now;
                     Said::Refused(Refusal::Desk)
                 } else {
                     match folder.job(&key)? {

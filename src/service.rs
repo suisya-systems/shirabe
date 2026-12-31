@@ -2,15 +2,15 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::amount::Amount;
 use crate::folder::{Folder, Locked, Record, Trouble, settings_path};
 use crate::job::{Job, Limits, Reason, State};
-use crate::lookup::{LookUp, Stop};
-use crate::settings;
+use crate::lookup::{LookUp, News, Order, Purse, Reservation, Stop, Word};
+use crate::settings::{self, Asking, Settings};
 
 /// How often the service looks for a job, or for an end put to the one at work.
 const LOOK: Duration = Duration::from_millis(500);
@@ -62,7 +62,16 @@ fn run(home: &Path, look_up: Arc<dyn LookUp>, pace: Pace) -> Result<Never, End> 
     let Some(_serving) = folder.serving()? else {
         return Err(End::Taken);
     };
-    start(&folder, home)?;
+    let settings = start(&folder, home)?;
+    if let Some(remark) = look_up.remark(folder.path()) {
+        eprintln!("shirabe: {remark}");
+    }
+    let desk = Desk {
+        look_up,
+        currency: settings.ceilings.currency,
+        asking: Arc::new(settings.asking),
+        pace,
+    };
     eprintln!("shirabe: serving");
 
     let mut work: Option<Work> = None;
@@ -75,7 +84,7 @@ fn run(home: &Path, look_up: Arc<dyn LookUp>, pace: Pace) -> Result<Never, End> 
                 }
             }
             None => {
-                work = next(&folder, &look_up)?;
+                work = next(&folder, &desk)?;
                 if work.is_none() {
                     thread::sleep(LOOK.min(pace.pulse));
                 }
@@ -86,6 +95,15 @@ fn run(home: &Path, look_up: Arc<dyn LookUp>, pace: Pace) -> Result<Never, End> 
             last_pulse = Instant::now();
         }
     }
+}
+
+/// What every job is begun with, from the start of the service on.
+struct Desk {
+    look_up: Arc<dyn LookUp>,
+    /// The one that the prices are in.
+    currency: String,
+    asking: Arc<Asking>,
+    pace: Pace,
 }
 
 /// A sign of life says that all is well, so everything is looked at first, as
@@ -103,7 +121,7 @@ fn pulse(folder: &Folder, work: Option<&Work>) -> Result<(), Trouble> {
 /// Reads the settings, settles what the last run left, and says in the record
 /// what is in force. With a fault in the settings it still does the rest, so
 /// that no job says it is at work while no service runs.
-fn start(folder: &Folder, home: &Path) -> Result<(), Trouble> {
+fn start(folder: &Folder, home: &Path) -> Result<Settings, Trouble> {
     let lock = folder.lock_to_begin()?;
     let mut record = lock.begin()?;
     let read = settings::read(&settings_path(home));
@@ -116,15 +134,19 @@ fn start(folder: &Folder, home: &Path) -> Result<(), Trouble> {
         eprintln!("shirabe: files of jobs that cannot be read, left alone: {damaged}");
     }
 
-    record.most = read.ceilings;
+    record.most = match &read.settings {
+        Ok(settings) => Ok(settings.ceilings.clone()),
+        Err(faults) => Err(faults.clone()),
+    };
     lock.write_record(&record)?;
-    if let Err(faults) = &record.most {
-        return Err(Trouble::Mend(settings::list(faults)));
-    }
+    let settings = read
+        .settings
+        .map_err(|faults| Trouble::Mend(settings::list(&faults)))?;
     if has_stray {
         return Err(stray());
     }
-    lock.write_alive()
+    lock.write_alive()?;
+    Ok(settings)
 }
 
 struct Found {
@@ -173,7 +195,7 @@ fn stray() -> Trouble {
 }
 
 /// Begins the newest job if it waits.
-fn next(folder: &Folder, look_up: &Arc<dyn LookUp>) -> Result<Option<Work>, Trouble> {
+fn next(folder: &Folder, desk: &Desk) -> Result<Option<Work>, Trouble> {
     let Some(key) = folder.record()?.newest else {
         return Ok(None);
     };
@@ -198,15 +220,18 @@ fn next(folder: &Folder, look_up: &Arc<dyn LookUp>) -> Result<Option<Work>, Trou
     else {
         return Ok(None);
     };
+    if limits.currency != desk.currency {
+        // It waited while the setting was changed: its cost cannot be counted.
+        eprintln!("shirabe: a job is not begun: its currency is not the one of the prices");
+        job.fail(Reason::Error);
+        job.cost_final = true;
+        lock.write_job(&key, &job)?;
+        return Ok(None);
+    }
     job.state = State::Working;
     lock.write_job(&key, &job)?;
     drop(lock);
-    Ok(Some(Work::begin(key, limits, request, look_up.clone())?))
-}
-
-enum News {
-    Cost(Amount),
-    End(Result<String, Reason>),
+    Ok(Some(Work::begin(folder, desk, key, limits, request)?))
 }
 
 /// The one job at work.
@@ -214,7 +239,10 @@ struct Work {
     key: String,
     limits: Limits,
     began: Instant,
+    ends: Instant,
     cost: Amount,
+    /// The most that the request under way may cost.
+    reserved: Option<Amount>,
     news: Receiver<News>,
     stop: Stop,
     stopped_at: Option<Instant>,
@@ -223,64 +251,108 @@ struct Work {
 
 impl Work {
     fn begin(
+        folder: &Folder,
+        desk: &Desk,
         key: String,
         limits: Limits,
         request: String,
-        look_up: Arc<dyn LookUp>,
     ) -> Result<Work, Trouble> {
-        let (tell, news) = mpsc::channel();
+        let began = Instant::now();
+        let minutes = u32::try_from(limits.minutes).unwrap_or(u32::MAX);
+        let time = desk.pace.minute.saturating_mul(minutes);
+        let percent = u32::try_from(desk.asking.wind_down_percent).unwrap_or(100);
+        let order = Order {
+            request,
+            limits: limits.clone(),
+            winds_down: began + time / 100 * percent,
+            ends: began + time,
+            asking: desk.asking.clone(),
+            folder: folder.path().to_owned(),
+        };
+        let ends = order.ends;
+        let (purse, news) = Purse::new();
         let stop = Stop::default();
         let its_stop = stop.clone();
+        let look_up = desk.look_up.clone();
         thread::Builder::new()
             .spawn(move || {
-                let cost = |cost| {
-                    let _ = tell.send(News::Cost(cost));
-                };
-                let end = look_up.look_up(&request, &cost, &its_stop);
-                let _ = tell.send(News::End(end));
+                let end = look_up.look_up(&order, &purse, &its_stop);
+                // The time limit goes by this moment, however long the service
+                // then waits for the lock.
+                purse.tell(News::End(end, Instant::now()));
             })
             .map_err(|error| Trouble::Failed(format!("no look-up can be started: {error}")))?;
-        let now = Instant::now();
         Ok(Work {
             key,
             limits,
-            began: now,
+            began,
+            ends,
             cost: Amount::ZERO,
+            reserved: None,
             news,
             stop,
             stopped_at: None,
-            last_written: now,
+            last_written: began,
         })
     }
 
     /// Waits a moment for news and writes down what there is. True once the
     /// look-up has ended.
     fn go_on(&mut self, folder: &Folder, pace: Pace) -> Result<bool, Trouble> {
-        let mut end = None;
-        let mut write = self.last_written.elapsed() >= pace.pulse;
-        match self.news.recv_timeout(LOOK.min(pace.pulse)) {
-            Ok(News::Cost(cost)) => {
-                write |= cost != self.cost;
-                self.cost = cost;
-            }
-            Ok(News::End(result)) => end = Some(result),
-            Err(RecvTimeoutError::Timeout) => {}
+        let first = match self.news.recv_timeout(LOOK.min(pace.pulse)) {
+            Ok(news) => Some(news),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(Trouble::Failed("the look-up ended without a word".into()));
             }
-        }
-        let has_ended = end.is_some();
+        };
 
         let lock = folder.lock()?;
+        // The wait for the lock may have been long: what came meanwhile counts
+        // before the time does.
+        let now = Instant::now();
+        let before = (self.cost, self.reserved);
+        let mut reservation = None;
+        let mut end = None;
+        for news in first.into_iter().chain(self.news.try_iter()) {
+            match news {
+                News::Cost(cost) => self.cost = cost,
+                News::Reserve(asked) => reservation = Some(asked),
+                News::GiveBack => self.reserved = None,
+                News::Settle(cost) => {
+                    self.cost = self.cost.plus(cost);
+                    self.reserved = None;
+                }
+                News::End(result, at) => end = Some((result, at)),
+            }
+        }
+        let has_ended = end.is_some();
+        if has_ended && let Some(reserved) = self.reserved.take() {
+            // The request was cut off: what it really cost nobody knows.
+            self.cost = self.cost.plus(reserved);
+        }
+
         // Read again before each write: a `cancel` or `forget` may have come.
+        let mut word = Word::Over;
         let is_over = match folder.job(&self.key) {
             Ok(Some(mut job)) => {
                 let was = job.state;
-                job.worked_seconds = self.began.elapsed().as_secs();
+                let until = end.as_ref().map_or(now, |(_, at)| *at);
+                job.worked_seconds = until.duration_since(self.began).as_secs();
+                self.judge(&mut job, end.map(|(result, _)| result), until);
+                if job.state == State::Working
+                    && let Some(asked) = &reservation
+                {
+                    word = self.reserve(asked);
+                }
                 job.cost = self.cost;
-                self.judge(&mut job, end, pace);
+                job.reserved = self.reserved;
                 job.cost_final = has_ended;
-                if write || has_ended || job.state != was {
+                if before != (self.cost, self.reserved)
+                    || has_ended
+                    || job.state != was
+                    || self.last_written.elapsed() >= pace.pulse
+                {
                     lock.write_job(&self.key, &job)?;
                     self.last_written = Instant::now();
                 }
@@ -290,6 +362,10 @@ impl Work {
             _ => true,
         };
         drop(lock);
+        if let Some(asked) = reservation {
+            // Only now, when it is on disk. A look-up that is gone needs no word.
+            let _ = asked.word.send(word);
+        }
 
         if is_over && !has_ended {
             self.stop.raise();
@@ -301,16 +377,28 @@ impl Work {
         Ok(has_ended)
     }
 
+    /// Reserves for a request what it may cost at most, if it can still be sent.
+    fn reserve(&mut self, asked: &Reservation) -> Word {
+        if Instant::now() >= asked.until {
+            Word::Late
+        } else if self.cost.plus(asked.amount) > self.limits.cost {
+            Word::TooMuch
+        } else {
+            self.reserved = Some(asked.amount);
+            Word::Granted
+        }
+    }
+
     /// Ends the job if it is still at work and its limits or its look-up say so.
-    /// A job that was ended from outside gets no page and no reason any more.
-    fn judge(&self, job: &mut Job, end: Option<Result<String, Reason>>, pace: Pace) {
+    /// `at` is when the look-up returned, or now while it works. A job that was
+    /// ended from outside gets no page and no reason any more.
+    fn judge(&self, job: &mut Job, end: Option<Result<String, Reason>>, at: Instant) {
         if job.state != State::Working {
             return;
         }
-        let minutes = u32::try_from(self.limits.minutes).unwrap_or(u32::MAX);
         if self.cost > self.limits.cost {
             job.fail(Reason::Cost);
-        } else if self.began.elapsed() >= pace.minute.saturating_mul(minutes) {
+        } else if at >= self.ends {
             job.fail(Reason::Time);
         } else {
             match end {

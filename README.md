@@ -1,26 +1,45 @@
 # shirabe
 Looks into one question and returns one page with its sources
 
-shirabe is a small resident program for Linux and macOS. It takes one job at a time from one caller, a program of the same person on the same machine, which runs shirabe's command. It keeps the job and says what became of it. It opens no port.
+shirabe is a small resident program for Linux and macOS. It takes one job at a time from one caller, a program of the same person on the same machine, which runs shirabe's command. It asks a Claude model over Anthropic's API, which searches the web and fetches pages, keeps the job and says what became of it. It opens no port.
 
-**There is no look-up yet.** Every job ends as `failed` with the reason `error` and costs nothing. How it all works is in [docs/design.md](docs/design.md).
+Each look-up costs money, and what is asked leaves the machine: read [What leaves the machine](#what-leaves-the-machine) and [What it costs](#what-it-costs) first. How it all works is in [docs/design.md](docs/design.md).
+
+**It has not yet been tried with a real key.** All that is said here of the provider is taken from its documents.
 
 ## Set it up
 
-1. Install the program (Rust 1.89 or later):
+Do it in this order. The key comes last: without it no request is sent.
+
+1. Install the program (Rust 1.89 or later, and a C compiler):
 
    ```sh
    cargo install --locked --path . --bin shirabe
    ```
 
-2. Write the settings into `~/.config/shirabe/settings.toml`, on both systems. All four are needed; these are the first values:
+2. Write the settings into `~/.config/shirabe/settings.toml`, on both systems. All are needed; these are the first values:
 
    ```toml
-   most_minutes = 60      # whole minutes: ceiling for a job's time
-   most_cost = 5.00       # at most 6 decimals: ceiling for a job's cost
-   most_wait_hours = 72   # whole hours: ceiling for the wait for an answer
-   currency = "USD"       # three capital letters
+   most_minutes = 60            # whole minutes: ceiling for a job's time
+   most_cost = 5.00             # at most 6 decimals: ceiling for a job's cost
+   most_wait_hours = 72         # whole hours: ceiling for the wait for an answer
+   currency = "USD"             # three capital letters: of the ceiling and the prices
+   wind_down_percent = 75       # 1 to 99: at this share of a job's time or cost it stops searching and writes the page
+   model = "claude-opus-5-6"
+   prices.input = 4.00          # per 1,000,000 tokens, as are the next three
+   prices.cache_write = 5.00    # the price for 5 minutes
+   prices.cache_read = 0.20
+   prices.output = 20.00
+   prices.search = 10.00        # per 1,000 searches
+   request_searches = 2         # the most searches in one request
+   request_fetches = 1          # the most pages fetched in one request
+   page_tokens = 5000           # the most tokens of a fetched page
+   answer_tokens = 4000         # the most tokens the model writes at a time
    ```
+
+   The prices are those of Claude Opus 5.6 on 2026-12-31. shirabe never looks them up: if the provider changes them, or you change `model`, change them too. For a model with two steps of prices, such as Claude Haiku 5.5, enter the higher ones. The model must accept the setting `effort`: Claude Opus 5.6 and Claude Sonnet 5.6 do, Claude Haiku 4.5 does not.
+
+   The last four values are guesses until they have been measured with a real key.
 
 3. Let the system start the service.
 
@@ -48,6 +67,49 @@ shirabe is a small resident program for Linux and macOS. It takes one job at a t
    shirabe who
    ```
 
+5. Put the key in its place, as the next section says, once the calling program is ready too.
+
+## The workspace, its spend limit and the key
+
+You need an organization in the [Claude Console](https://platform.claude.com) and must be an admin of it.
+
+1. Make a workspace for shirabe alone. Do not take the default one.
+2. Set a monthly spend limit for that workspace, in its limits. This is the only limit that does not go by shirabe's own figures, so it is the outer bound of what shirabe can cost you. When it is reached, jobs end as `failed`, `provider_limit`.
+3. Make an API key in that workspace, for shirabe alone.
+4. Put it into the folder with these commands. They wait for the key and show nothing while you paste it; then press Enter. So it is in no command's arguments and not in the shell's history.
+
+```bash
+# In bash: type `bash` first if your shell is another one.
+# Linux; on macOS: folder=~/Library/Application\ Support/shirabe
+folder=~/.local/share/shirabe
+(set +xa; umask 077; cd "$folder" && unset key && rm -f key.new && IFS= read -rs key &&
+  printf '%s\n' "$key" > key.new && [ ! -d key ] && mv -f key.new key)
+```
+
+The key counts from the next job on, without a new start of the service. The same commands put a new key in place of an old one. To take it away, delete the file `key` in the folder, and the key itself in the Console.
+
+The file must be a plain file, open to you alone. If there is no key, or shirabe does not take the file, no request is sent, the job ends as `failed`, `error`, and the service's log says why. It says so at its start too.
+
+shirabe sends the key to `https://api.anthropic.com` and to nowhere else. No setting changes that address, and a proxy named in the environment is not used.
+
+## What leaves the machine
+
+- **The whole request of a job goes to Anthropic.** Words of it can stand in the search queries and in the addresses that are fetched, so search services and web sites can see them too.
+- **A web page can try to steer the model**, for example to put words of the request into the address of another page. The model has no file, no shell and no tool but search and fetch, but this risk stays; the provider's own page on web fetch warns of it.
+- So **ask nothing with shirabe that must not leave the machine.**
+- Claude Opus 5.6 requires that the provider may keep the data for 30 days. An organization with zero data retention gets an error for each request unless the provider has made it eligible. For another model, see that model's page.
+
+`forget` erases a job's texts from this machine. It does not reach what was sent.
+
+## What it costs
+
+Before each request shirabe works out the most it may cost, writes that down, and sends the request only if it fits into what is left of the job's cost. After the answer the real cost takes its place, by the provider's own count of tokens and searches and your `prices`.
+
+- With the first values above, the first request of a short question reserves about 0.88 USD. **A job with a cost of less than about 0.89, more for a longer question, sends nothing and ends as `failed`, `cost`, at cost 0.** One with 1.00 gets one request that searches, and then its page; one with 5.00 gets more. The real cost should be well below what is reserved. Smaller values for `request_searches`, `request_fetches`, `page_tokens` and `answer_tokens` reserve less.
+- **It is an estimate, not a ceiling.** The provider does not say how large search results are, and `page_tokens` does not hold for a PDF. So a job can pass its limit by part of one request.
+- A request that was cut off, by `cancel`, by the time limit or by a restart, counts with all that was reserved for it, since nobody can say what it really cost.
+- A request that is under way when `wind_down_percent` is reached runs on; only the next one no longer searches.
+
 ## Change a setting
 
 Edit the file, then start the service again. Until then the old values count.
@@ -57,7 +119,7 @@ systemctl --user restart shirabe                 # Linux
 launchctl kickstart -k gui/$(id -u)/shirabe      # macOS
 ```
 
-A job at work at that moment ends as `failed`, `interrupted`. A setting that is unset, unreadable, zero or negative stops the service. It is then not started again by itself; `shirabe who` names the setting. Mend it and give the same command.
+A job at work at that moment ends as `failed`, `interrupted`. A setting that is unset, unreadable, zero or negative stops the service. It is then not started again by itself; `shirabe who` names the setting. Mend it and give the same command. A job that waited while `currency` was changed is not begun: it ends as `failed`, `error`.
 
 ## Stop and start it
 
@@ -69,9 +131,20 @@ launchctl bootout gui/$(id -u)/shirabe           # macOS
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/shirabe.plist
 ```
 
-What the service has to say is in `journalctl --user -u shirabe` on Linux and in `~/Library/Logs/shirabe.log` on macOS. No text and no key of a job is ever in it.
+What the service has to say is in `journalctl --user -u shirabe` on Linux and in `~/Library/Logs/shirabe.log` on macOS. No text and no key of a job is ever in it, nor the provider's key.
 
 On macOS a service that was ended by force (`kill -9`) starts again only when you log in or start it by hand.
+
+## Renew the list of certificate authorities
+
+shirabe goes by a list of certificate authorities that is built into the program. Installing the same version again does not renew it. Every few months, and when no request reaches the provider any more:
+
+```sh
+cargo update -p webpki-roots
+cargo install --locked --path . --bin shirabe
+```
+
+Commit the changed `Cargo.lock`, and start the service again.
 
 ## The folder
 
@@ -80,7 +153,7 @@ On macOS a service that was ended by force (`kill -9`) starts again only when yo
 | Linux | `~/.local/share/shirabe` |
 | macOS | `~/Library/Application Support/shirabe` |
 
-It holds the record of all jobs, and later the provider's key. It is open to you alone; if it is open to others, or is a link, shirabe stops and says so. Stop the service before you move the folder.
+It holds the record of all jobs and the provider's key. It is open to you alone; if it is open to others, or is a link, shirabe stops and says so. Stop the service before you move the folder.
 
 ### Leave it out of the machine's backup
 
@@ -156,4 +229,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --no-fail-fast
 ```
 
-`shirabe-stand-in` is the same program with a look-up that the tests steer. It is not for use. What each command prints in each state is kept in `tests/fixtures/outputs/`.
+`shirabe-stand-in` is the same program with a look-up that the tests steer, or with the real one against a stand-in of the provider. It is not for use, and it never opens the key. No test sends anything to the provider. The tests in `tests/connection.rs` listen on a port of 127.0.0.1. What each command prints in each state is kept in `tests/fixtures/outputs/`.
