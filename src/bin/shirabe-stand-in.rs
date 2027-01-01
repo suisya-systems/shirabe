@@ -42,6 +42,10 @@
 //! | `silent-start` | It says nothing at all |
 //! | `silent-before` | At a question it stops before it asks for the first request |
 //! | `silent-after` | At a question it stops once its request is out |
+//! | `dies-at-start` | It ends by a signal before its first word; it has no bounds |
+//! | `dies-trying` | The same when it is to try the acts |
+//! | `panics-trying` | It panics when it is to try the acts |
+//! | `dies-after` | At a question it ends by a signal once its request is out |
 //! | `tells` | It replies with its own arguments and environment |
 //! | `lies-<lie>` | At a question it does what it may not; see `lie` |
 //!
@@ -60,7 +64,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use shirabe::helper::{self, Act, Around, Hold, Unheld, says, told};
+use shirabe::helper::{self, Act, Around, Hold, Unheld, Untried, says, told};
 use shirabe::{
     Amount, Connection, Helper, Http, Key, Line, LookUp, Order, Pace, Provider, Purse, Reason,
     Reply, Sent, Stop, Talk, TalkOrder,
@@ -116,7 +120,7 @@ impl Steered {
             None => of_shirabe(),
             Some(which) => {
                 let around = match which.trim() {
-                    "none" => Around::Nothing,
+                    "none" | "dies-at-start" | "dies-trying" => Around::Nothing,
                     "unset" => Around::Missing,
                     _ => Around::Bounds,
                 };
@@ -311,6 +315,17 @@ fn help(parent: i32, which: &str) -> io::Result<()> {
             helper::tell_held(&mut line, Some(Unheld::Landlock))?;
             return wait_for_end(&mut line);
         }
+        "dies-at-start" => process::abort(),
+        "dies-trying" | "panics-trying" => {
+            // SAFETY: nothing else of this process uses descriptor 0.
+            let mut line = unsafe { helper::Line::handed() };
+            helper::tell_held(&mut line, None)?;
+            line.receive()?;
+            if which == "dies-trying" {
+                process::abort();
+            }
+            panic!("a made-up fault");
+        }
         "none" => Hold::Nothing,
         "files" => Hold::Files,
         "calls" => Hold::Calls,
@@ -327,6 +342,10 @@ fn help(parent: i32, which: &str) -> io::Result<()> {
     match which {
         "silent-before" => {}
         "silent-after" => drop(ask(&mut line, FIRST, "")?),
+        "dies-after" => {
+            ask(&mut line, FIRST, "")?;
+            process::abort();
+        }
         "tells" => {
             let told: Vec<_> = env::args()
                 .chain(env::vars().map(|(name, value)| format!("{name}={value}")))
@@ -448,6 +467,45 @@ fn lie(line: &mut helper::Line, which: &str) -> io::Result<()> {
     }
 }
 
+/// Of an act at which the helper was ended by a signal.
+const ENDED: i32 = -1;
+
+/// How each act ended in a helper of its own.
+fn try_inside(place: &str, acts: &[Act]) -> Result<Vec<i32>, Untried> {
+    let helper = match place {
+        "all" | "again" => of_shirabe(),
+        place => Helper::stand_in(HELPER, &[place], Around::Bounds),
+    };
+    let ends = Instant::now() + Duration::from_secs(30);
+    let mut running = helper.start(ends, true)?;
+    if place == "again" {
+        become_again(&mut running.line).map_err(|error| error.to_string())?;
+    }
+    running.tried(acts)
+}
+
+/// On macOS a library of the system ends the process that looks for a host
+/// inside the bounds: it may not even ask for its own number. So that act gets a
+/// helper of its own there, and no other act may end like this.
+fn try_all_inside(place: &str, acts: &[Act]) -> Result<Vec<i32>, Untried> {
+    let may_end_it = |act: &&Act| cfg!(target_os = "macos") && act.verb == "resolve";
+    let others: Vec<Act> = acts.iter().filter(|it| !may_end_it(it)).cloned().collect();
+    let mut ends = try_inside(place, &others)?.into_iter();
+    let mut all = Vec::new();
+    for act in acts {
+        if may_end_it(&act) {
+            match try_inside(place, std::slice::from_ref(act)) {
+                Ok(end) => all.extend(end),
+                Err(untried) if untried.is_ended_by_signal => all.push(ENDED),
+                Err(untried) => return Err(untried),
+            }
+        } else {
+            all.extend(ends.next());
+        }
+    }
+    Ok(all)
+}
+
 /// Prints how each act ended, or says why none was tried.
 fn try_bounds(place: &str) -> Result<(), String> {
     let text = io::read_to_string(io::stdin()).map_err(|error| error.to_string())?;
@@ -462,15 +520,7 @@ fn try_bounds(place: &str) -> Result<(), String> {
         acts.iter().map(|act| helper::end_of(act, parent)).collect()
     } else {
         helper::keep_descriptors().map_err(|error| error.to_string())?;
-        let helper = match place {
-            "all" | "again" => of_shirabe(),
-            place => Helper::stand_in(HELPER, &[place], Around::Bounds),
-        };
-        let mut running = helper.start(Instant::now() + Duration::from_secs(30))?;
-        if place == "again" {
-            become_again(&mut running.line).map_err(|error| error.to_string())?;
-        }
-        helper::tried(&mut running.line, &acts)?
+        try_all_inside(place, &acts).map_err(|untried| untried.why)?
     };
     println!("{}", json!(ends));
     Ok(())

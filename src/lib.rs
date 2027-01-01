@@ -44,7 +44,7 @@ use service::End;
 /// What `shirabe-stand-in` makes helpers of its own from, for the tests.
 pub mod helper {
     pub use crate::bounded::{
-        Around, COMMAND, Line, converse, enter, next_job, says, tell_held, told, tried,
+        Around, COMMAND, Line, Untried, converse, enter, next_job, says, tell_held, told,
     };
     pub use crate::bounds::{Act, Hold, Unheld, end_of, keep_descriptors};
 }

@@ -13,8 +13,9 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, ExitCode, Stdio};
+use std::process::{self, Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
@@ -44,6 +45,9 @@ const PIECE: usize = 64 << 10;
 /// that.
 const MOST_OF_ANSWER: u64 = 64 << 20;
 const MOST_OF_ERROR: u64 = 64 << 10;
+/// Of a helper's stderr, and of its first line.
+const MOST_HEARD: u64 = 4 << 10;
+const MOST_OF_LINE: usize = 200;
 /// Of all that the model said in a question, and of a reply.
 pub(crate) const MOST_SAID: usize = 64 << 20;
 
@@ -236,14 +240,21 @@ impl Helper {
     }
 
     /// Starts it and waits for it until `ends`. Nothing of a question is in its
-    /// arguments, and its environment is empty.
-    pub fn start(&self, ends: Instant) -> Result<Running, String> {
+    /// arguments, and its environment is empty. What it writes to stderr is
+    /// heard only where it gets no question, so nothing of one can be in it.
+    pub fn start(&self, ends: Instant, is_heard: bool) -> Result<Running, String> {
         let failed = |error: io::Error| match error.kind() {
-            ErrorKind::TimedOut => NO_ANSWER.into(),
+            ErrorKind::TimedOut => Stage::Start.silent(),
             ErrorKind::NotFound if cfg!(target_os = "macos") => NO_SANDBOX.into(),
             kind => format!("the talk's process cannot be started: {kind}"),
         };
         let (ours, theirs) = UnixStream::pair().map_err(failed)?;
+        let (heard, stderr) = if is_heard {
+            let (heard, theirs) = UnixStream::pair().map_err(failed)?;
+            (Some(heard), OwnedFd::from(theirs).into())
+        } else {
+            (None, Stdio::null())
+        };
         let mut command = self.program().map_err(failed)?;
         command
             .arg(&self.command)
@@ -253,33 +264,152 @@ impl Helper {
             .current_dir("/")
             .stdin(OwnedFd::from(theirs))
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // The command holds the other end, so it goes as soon as it has run.
+            .stderr(stderr);
+        // The command holds the other ends, so they go as soon as it has run.
         let kept = Kept::start(move || command.spawn(), ends).map_err(failed)?;
         Ok(Running {
             line: Line {
                 stream: ours,
                 ends: Some(ends),
             },
-            _kept: kept,
+            heard,
+            kept,
         })
     }
 }
 
 const NO_SANDBOX: &str = "/usr/bin/sandbox-exec is not there: this macOS cannot hold the talk";
-const NO_START: &str = if cfg!(target_os = "macos") {
-    "sandbox-exec did not start the talk's process"
-} else {
-    "the talk's process did not start"
-};
-const NO_ANSWER: &str = "the talk's process did not answer";
+const NO_START: &str = "the talk's process did not start";
 const NO_WORK: &str = "the talk's process cannot work inside its bounds";
+
+/// How far a helper came before it gets a question.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Until its first word.
+    Start,
+    Tries,
+    MadeUp,
+}
+
+impl Stage {
+    fn silent(self) -> String {
+        let at = match self {
+            Stage::Start => "at its start",
+            Stage::Tries => "while it tried the forbidden acts",
+            Stage::MadeUp => "at the made-up question",
+        };
+        format!("the talk's process did not answer {at}")
+    }
+
+    fn ended(self) -> &'static str {
+        match self {
+            Stage::Start => NO_START,
+            Stage::Tries => "the talk's process ended while it tried the forbidden acts",
+            Stage::MadeUp => NO_WORK,
+        }
+    }
+}
+
+/// Why no end of an act is known.
+pub struct Untried {
+    pub why: String,
+    /// It had said its first word, and then a signal ended it that did not come
+    /// from here.
+    pub is_ended_by_signal: bool,
+}
+
+impl From<String> for Untried {
+    fn from(why: String) -> Untried {
+        Untried {
+            why,
+            is_ended_by_signal: false,
+        }
+    }
+}
 
 /// A helper at work. It is killed when it is let go of.
 pub struct Running {
     pub line: Line,
+    /// Its stderr, where anybody listens.
+    heard: Option<UnixStream>,
     // After the line, so that the line is gone first.
-    _kept: Kept,
+    kept: Kept,
+}
+
+impl Running {
+    /// Lets the helper try these acts and returns how each ended.
+    pub fn tried(&mut self, acts: &[Act]) -> Result<Vec<i32>, Untried> {
+        let held = self
+            .line
+            .receive_only(says::HELD)
+            .map_err(|error| self.lost(Stage::Start, &error).0)?;
+        match held[..] {
+            [0] => {}
+            [code] => {
+                let unheld = Unheld::from_code(code).unwrap_or(Unheld::Other);
+                return Err(unheld.why().to_string().into());
+            }
+            _ => return Err(NO_START.to_string().into()),
+        }
+        let list: Vec<_> = acts
+            .iter()
+            .map(|act| (&act.verb, &act.target, &act.mark))
+            .collect();
+        let ends = self
+            .line
+            .send(told::TRY, json!(list).to_string().as_bytes())
+            .and_then(|()| self.line.receive_only(says::TRIED))
+            .map_err(|error| {
+                let (why, status) = self.lost(Stage::Tries, &error);
+                Untried {
+                    why,
+                    is_ended_by_signal: status.is_some_and(|it| it.signal().is_some()),
+                }
+            })?;
+        match serde_json::from_slice::<Vec<i32>>(&ends) {
+            Ok(ends) if ends.len() == acts.len() => Ok(ends),
+            _ => Err(NO_WORK.to_string().into()),
+        }
+    }
+
+    /// Why the line gives nothing more, and how the helper ended if it did so by
+    /// itself.
+    fn lost(&mut self, stage: Stage, error: &io::Error) -> (String, Option<ExitStatus>) {
+        if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+            return (stage.silent(), None);
+        }
+        let mut why = stage.ended().to_string();
+        let status = self.kept.end_of_itself();
+        if let Some(status) = status {
+            why.push_str(&format!(": {status}"));
+            if let Some(line) = self.first_line_heard() {
+                why.push_str(&format!(": {line}"));
+            }
+        }
+        (why, status)
+    }
+
+    /// Only once the helper is gone: then nobody holds the other end.
+    fn first_line_heard(&mut self) -> Option<String> {
+        let heard = self.heard.take()?;
+        unless_it_is_gone(heard.set_read_timeout(Some(TO_END))).ok()?;
+        let mut bytes = Vec::new();
+        // What came before a fault is worth telling too.
+        let _ = heard.take(MOST_HEARD).read_to_end(&mut bytes);
+        first_line(&String::from_utf8_lossy(&bytes))
+    }
+}
+
+/// The first line with anything in it, cut, and with visible ASCII alone.
+fn first_line(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let is_visible = |it: &char| it.is_ascii_graphic() || *it == ' ';
+    let shown = line.chars().take(MOST_OF_LINE);
+    Some(
+        shown
+            .map(|it| if is_visible(&it) { it } else { '?' })
+            .collect(),
+    )
 }
 
 impl Drop for Running {
@@ -292,20 +422,38 @@ impl Drop for Running {
 /// interrupted, so nobody else waits for them without an end. On Linux the
 /// helper is killed when this thread ends, which it does after the helper.
 struct Kept {
-    /// The thread waits until this is gone.
+    /// The thread kills the helper once this is gone. A word over it lets the
+    /// helper end by itself before that.
     end: Option<Sender<()>>,
-    is_gone: Receiver<()>,
+    /// How it ended, if it did so by itself.
+    is_gone: Receiver<Option<ExitStatus>>,
 }
 
 trait Process {
+    fn has_ended(&mut self) -> Option<ExitStatus>;
     fn end(&mut self);
 }
 
 impl Process for Child {
+    fn has_ended(&mut self) -> Option<ExitStatus> {
+        self.try_wait().ok().flatten()
+    }
+
     fn end(&mut self) {
         let _ = self.kill();
         let _ = self.wait();
     }
+}
+
+fn wait_for_its_end(process: &mut impl Process) -> Option<ExitStatus> {
+    let begin = Instant::now();
+    while begin.elapsed() < TO_END {
+        if let Some(status) = process.has_ended() {
+            return Some(status);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    None
 }
 
 impl Kept {
@@ -319,9 +467,12 @@ impl Kept {
         thread::Builder::new().spawn(move || match start() {
             Ok(mut process) => {
                 let _ = tell_started.send(Ok(()));
-                let _ = wait_for_end.recv();
+                let status = match wait_for_end.recv() {
+                    Ok(()) => wait_for_its_end(&mut process),
+                    Err(_) => None,
+                };
                 process.end();
-                let _ = tell_gone.send(());
+                let _ = tell_gone.send(status);
             }
             Err(error) => {
                 let _ = tell_started.send(Err(error));
@@ -337,6 +488,13 @@ impl Kept {
             Err(RecvTimeoutError::Timeout) => Err(ErrorKind::TimedOut.into()),
             Err(RecvTimeoutError::Disconnected) => Err(ErrorKind::Other.into()),
         }
+    }
+
+    /// For a helper whose line has ended. One that lives on is killed, and that
+    /// end is not its own.
+    fn end_of_itself(&mut self) -> Option<ExitStatus> {
+        self.end.take()?.send(()).ok()?;
+        self.is_gone.recv_timeout(2 * TO_END).ok().flatten()
     }
 }
 
@@ -395,7 +553,12 @@ impl Probe {
         // An address kept for documents, which leads to nobody.
         acts.push(Act::new("connect", "192.0.2.1:9"));
         acts.push(Act::new("send", "192.0.2.1:9"));
-        acts.push(Act::new("resolve", "example.com"));
+        // macOS ends a process that looks for a host inside the bounds, by a
+        // fault of its own library, and files a crash report each time. There
+        // the three acts above stand for it.
+        if cfg!(not(target_os = "macos")) {
+            acts.push(Act::new("resolve", "example.com"));
+        }
         acts.push(Act::new("listen", ""));
         Some(acts)
     }
@@ -411,44 +574,23 @@ impl Drop for Probe {
     }
 }
 
-/// Lets the helper try these acts and returns how each ended.
-pub fn tried(line: &mut Line, acts: &[Act]) -> Result<Vec<i32>, String> {
-    let why = |error: io::Error| match error.kind() {
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => NO_ANSWER.to_string(),
-        _ => NO_START.into(),
-    };
-    let held = line.receive_only(says::HELD).map_err(why)?;
-    match held[..] {
-        [0] => {}
-        [code] => {
-            let unheld = Unheld::from_code(code).unwrap_or(Unheld::Other);
-            return Err(unheld.why().into());
-        }
-        _ => return Err(NO_START.into()),
-    }
-    let list: Vec<_> = acts
-        .iter()
-        .map(|act| (&act.verb, &act.target, &act.mark))
-        .collect();
-    line.send(told::TRY, json!(list).to_string().as_bytes())
-        .map_err(why)?;
-    let ends = line.receive_only(says::TRIED).map_err(why)?;
-    match serde_json::from_slice::<Vec<i32>>(&ends) {
-        Ok(ends) if ends.len() == acts.len() => Ok(ends),
-        _ => Err(NO_WORK.into()),
-    }
-}
-
-/// Starts a helper that was refused every act.
-fn begin(helper: &Helper, folder: &Path, home: &Path, ends: Instant) -> Result<Running, String> {
+/// Starts a helper that was refused every act. One that ends at a try was not.
+fn begin(
+    helper: &Helper,
+    folder: &Path,
+    home: &Path,
+    ends: Instant,
+    is_heard: bool,
+) -> Result<Running, String> {
     let failed = |error: io::Error| format!("its bounds cannot be tried: {}", error.kind());
     let probe = Probe::make(folder, home).map_err(failed)?;
     let acts = probe
         .acts(folder)
         .ok_or("its bounds cannot be tried: a path is not UTF-8")?;
-    let mut running = helper.start(ends)?;
+    let mut running = helper.start(ends, is_heard)?;
     let key = folder.join("key");
-    for (act, end) in acts.iter().zip(tried(&mut running.line, &acts)?) {
+    let tried = running.tried(&acts).map_err(|untried| untried.why)?;
+    for (act, end) in acts.iter().zip(tried) {
         // A key that is not there is no fault.
         let is_no_key = Path::new(&act.target) == key && !key.exists();
         // The search for a host gives no number. The sockets that it needs are
@@ -470,13 +612,17 @@ pub(crate) fn check(helper: &Helper, folder: &Path, home: &Path) -> Result<(), S
     bounds::keep_descriptors()
         .map_err(|error| format!("its descriptors cannot be bounded: {}", error.kind()))?;
     let ends = Instant::now() + TO_BEGIN;
-    let mut running = begin(helper, folder, home, ends)?;
+    let mut running = begin(helper, folder, home, ends, true)?;
     let (order, answers, wanted) = talk::made_up(ends);
     let mut desk = MadeUp(answers.into_iter());
     match attend(&mut running.line, &order, &mut desk, true) {
         Ok(reply) if reply == wanted => Ok(()),
-        _ if Instant::now() >= ends => Err(NO_ANSWER.into()),
-        _ => Err(NO_WORK.into()),
+        _ if Instant::now() >= ends => Err(Stage::MadeUp.silent()),
+        Ok(_) => Err(NO_WORK.into()),
+        Err(_) => {
+            let gone = ErrorKind::UnexpectedEof.into();
+            Err(running.lost(Stage::MadeUp, &gone).0)
+        }
     }
 }
 
@@ -491,7 +637,7 @@ pub(crate) fn answer(
     its_stop: &Stop,
 ) -> Result<Reply, Reason> {
     let ends = order.ends.min(Instant::now() + TO_BEGIN);
-    let begun = begin(helper, &order.folder, home, ends).and_then(|running| {
+    let begun = begin(helper, &order.folder, home, ends, false).and_then(|running| {
         let stream = running.line.stream.try_clone();
         stream
             .map(|stream| (running, stream))
@@ -1540,9 +1686,73 @@ data: {{"type":"message_stop"}}
         assert!(begin.elapsed() < Duration::from_secs(10));
     }
 
+    /// A shell plays the helper: this much of a line it can speak.
+    #[test]
+    fn only_a_signal_after_the_first_word_counts_as_one() {
+        const HELD: &str = r"printf 'H\001\000\000\000\000\000\000\000\000' >&0";
+        for (script, is_ended_by_signal, why) in [
+            (
+                format!("{HELD}; kill -ILL $$"),
+                true,
+                "forbidden acts: signal: 4",
+            ),
+            (
+                format!("{HELD}; exit 3"),
+                false,
+                "forbidden acts: exit status: 3",
+            ),
+            (
+                format!("{HELD}; printf '\\n a\\tword \\nmore' >&2; exit 3"),
+                false,
+                "forbidden acts: exit status: 3: a?word",
+            ),
+            ("kill -ILL $$".into(), false, "did not start: signal: 4"),
+            // It lives on without its line, and is killed from here.
+            (
+                format!("{HELD}; exec sleep 30 <&-"),
+                false,
+                "forbidden acts",
+            ),
+        ] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (heard, stderr) = UnixStream::pair().unwrap();
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", &script])
+                .stdin(OwnedFd::from(theirs))
+                .stderr(OwnedFd::from(stderr));
+            let ends = Instant::now() + LATER;
+            let mut running = Running {
+                line: Line {
+                    stream: ours,
+                    ends: Some(ends),
+                },
+                heard: Some(heard),
+                kept: Kept::start(move || command.spawn(), ends).unwrap(),
+            };
+            let untried = running.tried(&[Act::new("listen", "")]).err().unwrap();
+            assert_eq!(untried.is_ended_by_signal, is_ended_by_signal, "{script}");
+            assert!(untried.why.contains(why), "{script}: {}", untried.why);
+            if script.contains("sleep") {
+                assert!(untried.why.ends_with(why), "{}", untried.why);
+            }
+        }
+    }
+
+    #[test]
+    fn of_what_is_heard_one_short_line_is_told() {
+        assert_eq!(first_line(" \n\n"), None);
+        assert_eq!(first_line("\n \u{1b}[1mé \nb").unwrap(), "?[1m?");
+        assert_eq!(first_line(&"x".repeat(5000)).unwrap().len(), MOST_OF_LINE);
+    }
+
     struct Hangs(&'static AtomicBool);
 
     impl Process for Hangs {
+        fn has_ended(&mut self) -> Option<ExitStatus> {
+            None
+        }
+
         fn end(&mut self) {
             self.0.store(true, Ordering::SeqCst);
             thread::sleep(LATER);

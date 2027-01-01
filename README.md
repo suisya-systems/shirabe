@@ -149,7 +149,7 @@ The prices are those of Claude Sonnet 5.6 on 2027-01-01.
 
 ### What holds the talk
 
-What the provider answers to a talk question is read by a small helper process, a new one for each question. It cannot open, change or delete your files, look into your other programs, start a second program or reach any address. All it has is one line to the service, and it never gets the key. At its start the service lets the helper try the forbidden things on itself. If one works, or the limits cannot be set, the talk stays off; look-ups go on.
+What the provider answers to a talk question is read by a small helper process, a new one for each question. It cannot open, change or delete your files, look into your other programs, start a second program or reach any address. All it has is one line to the service, and it never gets the key. At its start the service lets the helper try the forbidden things on itself. If one works, or the limits cannot be set, the talk stays off; look-ups go on. One thing is not tried on macOS, the search for a host's name: macOS ends a program that tries it inside the limits. The ways to an address are tried there: the system's name service, a connection and a single message.
 
 What this does not hold:
 
@@ -157,13 +157,13 @@ What this does not hold:
 - The answer can be wrong, or can try to talk you into something. The limits hold the program, not the words. A helper that was taken over could write a false answer and name a real source for it.
 - Look-ups have no such helper. The service reads their answers with all of your rights.
 - The helper reads what an answer cost. One that was taken over could report too little, and so send more requests within the question's time than your amounts allow. The outer bound is the workspace's spend limit.
-- shirabe sets no limit to the helper's memory. One that was taken over could use up that of the machine for as long as it runs, and so disturb the service and your other programs.
+- shirabe sets no limit to the helper's memory yet (issue #19). One that was taken over could use up that of the machine for as long as it runs, and so disturb the service and your other programs.
 - On macOS the helper can still learn a few facts about the machine: the names in the root folder, the disks, who is logged in, the machine's own number and serial number, and the settings it starts with.
 - A fault in the limits of Linux or macOS themselves. Apple calls `sandbox-exec`, which sets them on macOS, deprecated: a later macOS may drop it. Then the talk goes off and says so.
 
 It needs macOS, or Linux 5.13 or later on x86_64 with Landlock switched on.
 
-**If `shirabe who --kind talk` names `bounds`**, the limits do not hold on this machine, and `why` says what was wrong. No setting changes that. If shirabe was just updated, start the service again. If it came with an update of the system, wait for a version of shirabe that fits it, or take `talk.toml` away: the look-ups need none of this.
+**If `shirabe who --kind talk` names `bounds`**, the limits do not hold on this machine, and `why` says what was wrong: how far the helper came, how it ended, and the first line that it or the system said about it. No setting changes that. If shirabe was just updated, start the service again. If it came with an update of the system, wait for a version of shirabe that fits it, or take `talk.toml` away: the look-ups need none of this.
 
 ## Change a setting
 
@@ -290,4 +290,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --no-fail-fast
 ```
 
-`shirabe-stand-in` is the same program with a look-up that the tests steer, or with the real one against a stand-in of the provider. It is not for use, and it never opens the key. No test sends anything to the provider. The tests in `tests/connection.rs` and `tests/talk_bounds.rs` listen on a port of 127.0.0.1. Those of the talk start helpers inside the real limits, so they fail inside another sandbox; `tests/talk_bounds.rs` also needs the internet. What each command prints in each state is kept in `tests/fixtures/outputs/`, and for the talk in `tests/fixtures/outputs-talk/`.
+`shirabe-stand-in` is the same program with a look-up that the tests steer, or with the real one against a stand-in of the provider. It is not for use, and it never opens the key. No test sends anything to the provider. The tests in `tests/connection.rs` and `tests/talk_bounds.rs` listen on a port of 127.0.0.1. Those of the talk start helpers inside the real limits, so they fail inside another sandbox; `tests/talk_bounds.rs` also needs the internet. On macOS it and `tests/talk_deaths.rs` leave a few crash reports of `shirabe-stand-in`, which dies in them on purpose. What each command prints in each state is kept in `tests/fixtures/outputs/`, and for the talk in `tests/fixtures/outputs-talk/`.
