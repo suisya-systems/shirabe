@@ -154,7 +154,7 @@ impl Places {
         on("socket", self.socket.to_str().unwrap(), "");
         if cfg!(target_os = "macos") {
             // Who is asked for the address of a host.
-            on("socket", "/var/run/mDNSResponder", "");
+            on("socket", "/private/var/run/mDNSResponder", "");
         }
         let address = (OUTSIDE, 443)
             .to_socket_addrs()

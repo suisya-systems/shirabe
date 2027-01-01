@@ -47,11 +47,16 @@ pub fn work_if_asked() {
 /// `test` is the name of the calling test.
 #[track_caller]
 pub fn assert_held(test: &str, folder: &Path) {
-    for (name, end) in acts(folder) {
+    prepare(folder);
+    let outside = acts(folder);
+    let count = outside.len();
+    for (name, end) in outside {
         if let Err(error) = end {
             panic!("the test cannot show a bound: outside it cannot {name}: {error}");
         }
     }
+    // The round outside has deleted one of the files.
+    prepare(folder);
     let said = said_inside(test, folder);
     println!("inside, with nothing of shirabe:\n{said}");
     let refused = said
@@ -59,9 +64,22 @@ pub fn assert_held(test: &str, folder: &Path) {
         .filter(|line| line.ends_with(": refused"))
         .count();
     assert!(
-        refused == acts(folder).len() && said.ends_with(DONE),
+        refused == count && said.ends_with(DONE),
         "this system cannot hold the bounds: {said}"
     );
+    for name in FILES {
+        assert!(folder.join(name).exists(), "{name} is gone: {said}");
+    }
+}
+
+/// What the acts need. An act on a file that is missing fails for that alone
+/// and shows no bound.
+const FILES: [&str; 2] = ["alone-file", "alone-doomed"];
+
+fn prepare(folder: &Path) {
+    for name in FILES {
+        fs::write(folder.join(name), "").unwrap();
+    }
 }
 
 fn said_inside(test: &str, folder: &Path) -> String {
@@ -124,14 +142,11 @@ fn work(folder: &Path) -> io::Result<()> {
 
 type Ends = Vec<(&'static str, io::Result<()>)>;
 
-/// The forbidden acts. Done one after the other outside, each of them can be
-/// done, and nothing is left of them.
+/// The forbidden acts, on what `prepare` has made. Done one after the other
+/// outside, each of them can be done.
 fn acts(folder: &Path) -> Ends {
     let file = folder.join("alone-file");
     let moved: PathBuf = folder.join("alone-file-moved");
-    // Only outside. Inside it is there and stays.
-    let _ = File::create(&file);
-    let _ = fs::write(folder.join("alone-doomed"), "");
     vec![
         ("make a file", {
             let made = folder.join("alone-made");
