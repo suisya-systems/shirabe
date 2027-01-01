@@ -281,14 +281,11 @@ impl Helper {
         let most = self.most;
         let start = move || command.spawn().map(|child| Watched { child, most });
         let kept = Kept::start(start, ends).map_err(failed)?;
-        Ok(Running {
-            line: Line {
-                stream: ours,
-                ends: Some(ends),
-            },
-            heard,
-            kept,
-        })
+        let line = Line {
+            stream: ours,
+            ends: Some(ends),
+        };
+        Running::new(line, heard, kept).map_err(failed)
     }
 }
 
@@ -351,6 +348,16 @@ pub struct Running {
 }
 
 impl Running {
+    /// What the helper said before it was killed is heard until the line is cut:
+    /// its end of it goes with it, or else ours a while later.
+    fn new(line: Line, heard: Option<UnixStream>, kept: Kept) -> io::Result<Running> {
+        let stream = line.stream.try_clone()?;
+        kept.lingers.on_raise(move || {
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+        Ok(Running { line, heard, kept })
+    }
+
     /// Lets the helper try these acts and returns how each ended.
     pub fn tried(&mut self, acts: &[Act]) -> Result<Vec<i32>, Untried> {
         let held = self
@@ -459,6 +466,9 @@ struct Kept {
     ending: Option<Ending>,
     /// Raised once the helper has ended or is killed, after `how` was told.
     has_ended: Stop,
+    /// Raised when it is killed and not gone a while later. Its end of the line
+    /// then stays open.
+    lingers: Stop,
 }
 
 /// Of the thread.
@@ -621,7 +631,8 @@ fn wait_for_its_end(process: &mut impl Process) -> Option<Ending> {
 }
 
 /// Until it ends, has to, or is let go of: then there is no ending to tell.
-fn watch(process: &mut impl Process, asks: &Receiver<Asked>) -> Option<Ending> {
+/// After it nobody can ask any more.
+fn watch(process: &mut impl Process, asks: Receiver<Asked>) -> Option<Ending> {
     loop {
         match asks.recv_timeout(LOOK) {
             Ok(Asked::End) => return wait_for_its_end(process),
@@ -645,6 +656,17 @@ fn watch(process: &mut impl Process, asks: &Receiver<Asked>) -> Option<Ending> {
     }
 }
 
+fn is_gone_soon(process: &mut impl Process) -> bool {
+    let begin = Instant::now();
+    while process.has_ended().is_none() {
+        if begin.elapsed() >= TO_END {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
 impl Kept {
     fn start<P: Process>(
         start: impl FnOnce() -> io::Result<P> + Send + 'static,
@@ -655,16 +677,21 @@ impl Kept {
         let (tell_how, how) = mpsc::channel();
         let has_ended = Stop::default();
         let raised = has_ended.clone();
+        let lingers = Stop::default();
+        let is_lingering = lingers.clone();
         thread::Builder::new().spawn(move || match start() {
             Ok(mut process) => {
                 let _ = tell_started.send(Ok(()));
-                let ending = watch(&mut process, &asked);
+                let ending = watch(&mut process, asked);
                 // Told before the kill, so that nothing is taken from it after,
                 // and nobody waits until it is gone.
                 if let Some(ending) = ending {
                     let _ = tell_how.send(ending);
                     process.kill_only();
                     raised.raise();
+                    if !is_gone_soon(&mut process) {
+                        is_lingering.raise();
+                    }
                 }
                 process.end();
                 if ending == Some(UNSEEN) {
@@ -688,6 +715,7 @@ impl Kept {
                 how,
                 ending: None,
                 has_ended,
+                lingers,
             }),
             Ok(Err(error)) => Err(error),
             // With `asks` gone it is killed as soon as it is there.
@@ -873,10 +901,17 @@ pub(crate) fn check(helper: &Helper, folder: &Path, home: &Path) -> Result<(), S
         .map_err(|error| format!("its descriptors cannot be bounded: {}", error.kind()))?;
     let ends = Instant::now() + TO_BEGIN;
     let mut running = begin(helper, folder, home, ends, true)?;
+    made_up_question(&mut running, ends)
+}
+
+fn made_up_question(running: &mut Running, ends: Instant) -> Result<(), String> {
     let (order, answers, wanted) = talk::made_up(ends);
     let mut desk = MadeUp(answers.into_iter());
     match attend(&mut running.line, &order, &mut desk, true) {
-        Ok(reply) if reply == wanted => Ok(()),
+        Ok(reply) if reply == wanted => match running.kept.ended() {
+            Some(Ending::Memory(fault)) => Err(fault.why()),
+            _ => Ok(()),
+        },
         _ if Instant::now() >= ends => Err(Stage::MadeUp.silent()),
         Ok(_) => Err(NO_WORK.into()),
         Err(_) => {
@@ -1195,7 +1230,18 @@ impl<D: Desk> Attending<'_, D> {
             return Err(self.against_rules());
         };
         let estimate = request.estimate;
-        match self.desk.reserve(estimate, until) {
+        let word = self.desk.reserve(estimate, until);
+        // The word may have taken a while, and nothing is bought for a helper
+        // that is gone.
+        if !matches!(word, Word::Over)
+            && let Some(ending) = self.desk.ended()
+        {
+            if matches!(word, Word::Granted) {
+                self.desk.settle(Amount::ZERO);
+            }
+            return Err(self.gone(Some(ending)));
+        }
+        match word {
             Word::Granted => {}
             Word::Late => return self.unsent(step, &[Met::Time]),
             Word::TooMuch(short) => {
@@ -1204,12 +1250,6 @@ impl<D: Desk> Attending<'_, D> {
                 return self.unsent(step, &met.collect::<Vec<_>>());
             }
             Word::Over => return Err(Reason::Error),
-        }
-        // The word may have taken a while, and nothing is bought for a helper
-        // that is gone.
-        if let Some(ending) = self.desk.ended() {
-            self.desk.settle(Amount::ZERO);
-            return Err(self.gone(Some(ending)));
         }
         self.last_step = Some((step, true));
         self.is_settled = false;
@@ -2172,12 +2212,7 @@ data: {{"type":"message_stop"}}
             stream: ours,
             ends: Some(Instant::now() + LATER),
         };
-        let running = Running {
-            line,
-            heard: None,
-            kept,
-        };
-        (running, theirs)
+        (Running::new(line, None, kept).unwrap(), theirs)
     }
 
     #[test]
@@ -2254,22 +2289,49 @@ data: {{"type":"message_stop"}}
         }
     }
 
-    /// A process that is long in going.
+    /// A process that is long in going once it is killed.
     struct GoesSlowly {
         holds: Holds,
         takes: Duration,
         begins: Sender<()>,
+        goes: Option<Instant>,
+    }
+
+    impl GoesSlowly {
+        fn new(held: Option<u64>, takes: Duration) -> (GoesSlowly, Receiver<()>) {
+            let (begins, has_begun) = mpsc::channel();
+            let holds = Holds {
+                status: Some(ExitStatus::from_raw(3 << 8)),
+                ..Holds::now(held)
+            };
+            let goes = None;
+            let process = GoesSlowly {
+                holds,
+                takes,
+                begins,
+                goes,
+            };
+            (process, has_begun)
+        }
     }
 
     impl Process for GoesSlowly {
         fn has_ended(&mut self) -> Option<ExitStatus> {
+            self.holds.is_ended = self.goes.is_some_and(|goes| Instant::now() >= goes);
             self.holds.has_ended()
         }
 
         fn end(&mut self) {
+            self.kill_only();
+            while self.has_ended().is_none() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn kill_only(&mut self) {
+            let takes = self.takes;
+            self.goes.get_or_insert_with(|| Instant::now() + takes);
             let _ = self.begins.send(());
-            thread::sleep(self.takes);
-            self.holds.end();
         }
 
         fn most(&self) -> u64 {
@@ -2292,22 +2354,62 @@ data: {{"type":"message_stop"}}
             (None, soon, itself),
         ] {
             let begin = Instant::now();
-            let (begins, has_begun) = mpsc::channel();
-            let process = GoesSlowly {
-                holds: Holds {
-                    status: Some(status),
-                    ..Holds::now(held)
-                },
-                takes,
-                begins,
-            };
+            let (process, has_begun) = GoesSlowly::new(held, takes);
             let mut kept = Kept::start(move || Ok(process), begin + LATER).unwrap();
             has_begun.recv().unwrap();
             // By now it is settled that it ends, and how is found out.
             assert_eq!(kept.ended(), Some(ending));
             assert!(kept.has_ended.wait(LATER / 6), "{ending:?}");
+            // Nobody answers a look any more, and nobody waits for one.
+            let look = kept.look(LATER).map_err(|error| error.kind());
+            assert_eq!(look, Err(ErrorKind::UnexpectedEof));
             drop(kept);
             assert!(begin.elapsed() < LATER / 2, "{ending:?}");
+        }
+    }
+
+    /// It is killed and not gone, and so its end of the line stays open.
+    #[test]
+    fn a_line_is_not_waited_for_when_its_helper_is_long_in_going() {
+        let begin = Instant::now();
+        let (process, has_begun) = GoesSlowly::new(Some(MOST + 1), LATER);
+        let kept = Kept::start(move || Ok(process), begin + LATER).unwrap();
+        let (mut running, theirs) = running(kept);
+        let mut theirs = Line {
+            stream: theirs,
+            ends: None,
+        };
+        theirs.send(SETTLE.0, SETTLE.1).unwrap();
+        has_begun.recv().unwrap();
+        // What it said before is still heard.
+        assert_eq!(running.line.receive().unwrap().0, says::SETTLE);
+        let error = running.line.receive().unwrap_err();
+        assert!(begin.elapsed() < LATER / 2);
+        let (why, _) = running.lost(Stage::MadeUp, &error);
+        assert_eq!(why, Fault::TooMuch(MOST).why());
+    }
+
+    #[test]
+    fn no_helper_is_good_that_was_killed_for_its_memory_at_the_made_up_question() {
+        let too_much = Fault::TooMuch(MOST).why();
+        for (held, wanted) in [(MOST, Ok(())), (MOST + 1, Err(too_much))] {
+            let (mut running, theirs) = running(Holds::now(Some(held)).kept());
+            if held > MOST {
+                assert!(running.kept.has_ended.wait(LATER));
+            }
+            // Its answers lie ready all the same.
+            let helper = thread::spawn(move || {
+                let mut line = Line {
+                    stream: theirs,
+                    ends: None,
+                };
+                let job = next_job(&mut line).unwrap();
+                let _ = converse(&mut line, &job);
+            });
+            let end = made_up_question(&mut running, Instant::now() + LATER);
+            drop(running);
+            helper.join().unwrap();
+            assert_eq!(end, wanted);
         }
     }
 
@@ -2342,7 +2444,7 @@ data: {{"type":"message_stop"}}
             let (tell, told) = mpsc::channel();
             ask.send(Asked::Look(tell)).unwrap();
             drop(ask);
-            watch(&mut Changes(vec![held]), &asked);
+            watch(&mut Changes(vec![held]), asked);
             assert_eq!(told.recv().unwrap(), Some(fault), "{held:?}");
         }
     }
@@ -2513,15 +2615,17 @@ data: {{"type":"message_stop"}}
         let itself = Ending::Itself { status, most: MOST };
         // The end is asked for at the request, once its money is reserved, at
         // the bytes and at the reply.
-        for (ending, asked_before, requests, settled, is_taken) in [
-            (TOO_MUCH, 0, 0, 0, false),
-            (TOO_MUCH, 1, 0, 1, false),
-            (itself, 1, 0, 1, false),
-            (TOO_MUCH, 2, 1, 0, false),
-            (TOO_MUCH, 3, 1, 1, false),
-            (UNSEEN, 3, 1, 1, false),
-            (TOO_MUCH, 4, 1, 1, true),
-            (itself, 3, 1, 1, true),
+        for (ending, asked_before, refused, requests, settled, is_taken) in [
+            (TOO_MUCH, 0, None, 0, 0, false),
+            (TOO_MUCH, 1, None, 0, 1, false),
+            (itself, 1, None, 0, 1, false),
+            // The refusal does not hide the end.
+            (TOO_MUCH, 1, Some(1), 0, 0, false),
+            (TOO_MUCH, 2, None, 1, 0, false),
+            (TOO_MUCH, 3, None, 1, 1, false),
+            (UNSEEN, 3, None, 1, 1, false),
+            (TOO_MUCH, 4, None, 1, 1, true),
+            (itself, 3, None, 1, 1, true),
         ] {
             let ends = Instant::now() + LATER;
             let (ours, theirs) = UnixStream::pair().unwrap();
@@ -2539,7 +2643,10 @@ data: {{"type":"message_stop"}}
                 theirs.send(kind, bytes).unwrap();
             }
             let mut desk = Ends {
-                played: Played::ready(),
+                played: Played {
+                    refused,
+                    ..Played::ready()
+                },
                 ending,
                 asked_before,
             };
