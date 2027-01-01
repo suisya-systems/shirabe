@@ -11,7 +11,7 @@ use crate::amount::Amount;
 use crate::folder::{Folder, Locked, Record, Trouble, settings_path, talk_settings_path};
 use crate::job::{Job, Kind, Limits, Reason, State};
 use crate::lookup::{self, LookUp, News, Order, Purse, Reservation, Short, Stop, Word};
-use crate::settings::{self, Asking, Settings, TalkAsking, TalkSettings};
+use crate::settings::{self, Asking, Fault, Settings, TalkAsking, TalkSettings};
 use crate::talk::{Met, Question, Talk, TalkOrder};
 
 /// How often the service looks for a job, or for an end put to the one at work.
@@ -73,7 +73,7 @@ fn run(
     // may still have a request under way then, and the next service would settle
     // its job.
     mem::forget(serving);
-    let (settings, talk_settings) = start(&folder, home)?;
+    let (settings, talk_settings) = start(&folder, home, &*talk)?;
     if let Some(remark) = look_up.remark(folder.path()) {
         eprintln!("shirabe: {remark}");
     }
@@ -155,15 +155,27 @@ fn pulse(folder: &Folder, at_work: &[&str]) -> Result<(), Trouble> {
 /// Reads the settings, settles what the last run left, and says in the record
 /// what is in force. With a fault in the settings it still does the rest, so
 /// that no job says it is at work while no service runs. A fault in the
-/// settings of the talk turns the talk off and stops nothing.
-fn start(folder: &Folder, home: &Path) -> Result<(Settings, Option<TalkSettings>), Trouble> {
-    let lock = folder.lock_to_begin()?;
-    let mut record = lock.begin()?;
+/// settings of the talk turns the talk off and stops nothing, and so do bounds
+/// that do not hold.
+fn start(
+    folder: &Folder,
+    home: &Path,
+    talk: &dyn Talk,
+) -> Result<(Settings, Option<TalkSettings>), Trouble> {
     let read = settings::read(&settings_path(home));
     for remark in &read.remarks {
         eprintln!("shirabe: {remark}");
     }
-    let read_talk = settings::read_talk(&talk_settings_path(home));
+    let mut read_talk = settings::read_talk(&talk_settings_path(home));
+    // Before the lock, since it may take seconds and a command would wait.
+    if read.settings.is_ok()
+        && read_talk.settings.is_ok()
+        && let Err(why) = talk.check(folder.path(), home)
+    {
+        read_talk.settings = Err(vec![Fault::of_bounds(why)]);
+    }
+    let lock = folder.lock_to_begin()?;
+    let mut record = lock.begin()?;
     let how = if read_talk.is_lost {
         "the talk is off"
     } else {

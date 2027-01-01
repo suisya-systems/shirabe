@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::amount::Amount;
+use crate::bounded::Helper;
 use crate::connection::{Connection, Http, Line, Sent};
 use crate::job::Reason;
 use crate::key::Key;
@@ -26,12 +27,14 @@ const WRITE_UP: &str = "Write the page now from what you have.";
 /// How much of an error's body is read.
 const MOST_OF_ERROR: u64 = 64 << 10;
 /// A deadline of the connection may come this much before the job's end.
-const NEARLY: Duration = Duration::from_millis(100);
+pub(crate) const NEARLY: Duration = Duration::from_millis(100);
 
 /// The look-up over the provider's API.
 pub struct Provider {
     line: Box<dyn Line>,
     key: KeySource,
+    /// Who reads the answers of a talk.
+    pub(crate) helper: Helper,
 }
 
 enum KeySource {
@@ -46,14 +49,16 @@ impl Provider {
         Provider {
             line: Box::new(Http::provider()),
             key: KeySource::File,
+            helper: Helper::shipped(),
         }
     }
 
     /// To a stand-in of the provider, with a text that is no key.
-    pub fn stand_in(no_key: &'static str, line: impl Line) -> Provider {
+    pub fn stand_in(no_key: &'static str, line: impl Line, helper: Helper) -> Provider {
         Provider {
             line: Box::new(line),
             key: KeySource::Fixed(no_key),
+            helper,
         }
     }
 
@@ -117,9 +122,14 @@ impl Way<'_> {
         Reason::Error
     }
 
+    /// Sends one request and settles nothing.
+    pub fn send(&self, body: &str) -> Sent {
+        self.connection.send(body, &self.key, self.ends)
+    }
+
     /// Sends one request. What comes of it without an answer is settled here.
     pub fn exchange(&self, body: &str) -> Result<Answer, Reason> {
-        let sent = self.connection.send(body, &self.key, self.ends);
+        let sent = self.send(body);
         let no = |why: &str| {
             let left = self.ends.saturating_duration_since(Instant::now());
             if left < NEARLY {
@@ -595,7 +605,7 @@ fn address(block: &Value) -> Option<String> {
 }
 
 /// A limit that a person set has no code of its own; that of the provider has.
-fn is_spend_limit(status: u16, error: &Value) -> bool {
+pub(crate) fn is_spend_limit(status: u16, error: &Value) -> bool {
     let message = error["message"].as_str().unwrap_or_default();
     match status {
         400 => {

@@ -77,7 +77,8 @@ Not taken:
 - The provider's SDK for Rust: beta, async only, needs a newer Rust than 1.89, takes an address from the environment, and tries again by itself, which one reservation would not cover.
 - `rusqlite`: texts would stay in free pages and the write-ahead log unless scrubbed.
 - `clap`: a few commands whose options are all required, once each.
-- Crates for time, random numbers or `libc`: whole seconds, `/dev/urandom` and the standard library do. Two C functions, `setrlimit` and on Linux `prctl`, are declared by hand.
+- Crates for time, random numbers or `libc`: whole seconds, `/dev/urandom` and the standard library do. A few C functions are declared by hand, in `src/lib.rs` and `src/bounds.rs`.
+- `landlock`, `seccompiler`: each brings more crates for about 100 lines.
 
 ## Where things are
 
@@ -224,7 +225,7 @@ What follows an answer; the first row that fits holds. "Text" is the text after 
 
 ## The talk
 
-A second kind of job: a short question with what was said before it, which gets a short answer in parts. It has a place, ceilings, a model and an amount for the month of its own, so it runs beside a look-up. It stays off until Issue 10 has given it a process of its own; the README says so. All else said above holds for it too, but for what follows.
+A second kind of job: a short question with what was said before it, which gets a short answer in parts. It has a place, ceilings, a model and an amount for the month of its own, so it runs beside a look-up. What the provider answers is read in [a process of its own](#the-helper). All else said above holds for it too, but for what follows.
 
 ### In and out
 
@@ -236,7 +237,7 @@ A second kind of job: a short question with what was said before it, which gets 
 
 ### The conversation
 
-- `src/talk.rs` holds it behind one call, `answer(order, purse, stop)`. All that goes in is in the order; all that comes out is the reservations, the costs and the reply. A process of its own can stand there.
+- `src/talk.rs` holds both halves of it: what the helper does with an answer, and how the service writes a request and reckons its cost.
 - The fixed `system` text and the question are the only orders. Everything else handed over is a `search_result` block with citations on and a `source` made here, such as `handed:decision:2`.
 - The list of tools is one constant: `web_search_20250305`, with `searches` as `max_uses`. The provider counts that over a turn, so a question stays one turn.
 
@@ -254,6 +255,44 @@ What follows an answer; the first row that fits holds:
 
 What does not fit ends the question as `failed` with the first of `time`, `cost`, `month` that holds.
 
+### The helper
+
+What a web page or the model can choose the content of is taken apart in a process that can do nothing but talk to the service. `src/bounds.rs` has its limits and the tries, `src/bounded.rs` the line between the two.
+
+| Bytes | Read in |
+| --- | --- |
+| TLS and HTTP: handshake, status, headers | the service, with the code of the look-up |
+| The body: events, JSON, the model's text, citations, errors | the helper alone |
+| What the model said so far, when a second request is needed | the service, which only checks its form and builds nothing from it |
+| The finished reply | the service, checked as below |
+
+- **Start.** For each question the service starts its own program with the internal command `talk-bound <its process number>`: empty environment, folder `/`, stdin one end of a socket pair, stdout and stderr `/dev/null`. Only the helper of the check below, which gets no question, has the service listen to its stderr. At its own start the service marks all descriptors above 2 as closed on exec and takes none above 1023; the helper's first act is to close 3 to 1023. A thread of its own starts, kills and reaps the helper, so a start or an end that hangs holds no question up for more than its time and 3 s.
+- **Both systems.** No memory dumps, 60 s of processor time.
+- **Linux, x86_64 alone.** The helper asks the kernel to be killed with its parent and ends if its parent is not the process that was named. Then `no_new_privs`, Landlock with every right denied and no path or port allowed, and a filter that allows 25 system calls and answers EPERM to all others. Landlock does not cover a file's mode, owner or times, hence the list of what is allowed. A newer system library may need a call that is not on it: then the talk is off until the list is mended.
+- **macOS.** `/usr/bin/sandbox-exec` with the profile in `src/bounds.rs`, which holds from the program's first instruction on. It denies all but the program file, the system's libraries, the names in the root folder and the size of a page of memory. `(deny default)` does not cover `process-info*`, so that is denied by itself: without it the helper could read the arguments and the environment of every other program. Facts about the machine stay open, such as its disks and serial number. The helper may become its own program again, in the same limits.
+- **The tries.** Before it gets a question the helper tries the forbidden acts and tells how each ended: files in the home, the temporary folder and F; the key; a program; signals to, and facts about, other processes; a Unix socket, TCP, UDP, a port and, on Linux, a host's name. Only EPERM and EACCES count as refused. For a host's name any failure does, since the sockets it needs are tried too, and a key that is not there is no fault. A helper that dies at a try was not refused it. The service makes a file for this, named `talk-check-` and a random part, and takes only that one away again.
+- **A host's name on macOS.** `getaddrinfo` opens the system's own log (`os_log_create`), which asks for the number of its process. `(deny process-info*)` refuses that, and the library then ends the process, before any name is asked for. So the service does not try it there: each try would leave a crash report. That no name can be looked up rests on what is tried and refused: the socket of `mDNSResponder`, a connection and a message. A death says less than a refusal, so `tests/talk_bounds.rs` alone tries the name, in a helper of its own, and takes only a signal after the first word as an end of it. Nothing else of the helper may open that log: it looks up no host, and uses no time zone, no locale and no notification of the system. Whatever should open it all the same ends the question as `failed`, `error`, with what was reserved.
+- **At the start of the service** a made-up question then runs through the helper to its reply. Nothing is sent and nothing counted. This comes before the lock and the record, has 10 s, and is left out where a setting is at fault. If it fails, the talk is off: `who --kind talk` gives `{"off": [{"setting": "bounds", "kind": "not_held", "why": "..."}]}`, and the log says the same. `why` names how far the helper came, its exit status or signal if it ended by itself, and the first line of its stderr, cut to 200 characters of visible ASCII; that line can be the system's, such as one of `sandbox-exec`. If it happens first at a question, that one ends as `failed`, `error`, and the log says the same without that line.
+
+What goes over the line: the helper asks for a request, for the next bytes of its answer, settles it by the usage that it read, and ends with a reply or a reason. The service decides what may follow what:
+
+- The first request brings nothing of the model. Going on brings the newest answer alone, which the service puts after those it kept. If that cannot be sent back it brings nothing: the question then fails, or once the time has wound down a write-up follows. A write-up brings the whole turn, comes once and last, and offers no tool.
+- An answer of the model must be a list of blocks of the allowed types, a call one of `web_search`, and neither field there twice. It goes into the request as it is; the service writes all else.
+- The service reckons the estimate. From one request to the next the size of the conversation never falls.
+- Nothing is settled before bytes were read, nor after an answer broke off. What is not settled counts with its reservation.
+- The reply must be within its characters, cite just where it has sources, name only texts that this question handed over, and have addresses and titles by the rules of the page.
+- The log gets no text of the helper: it names a sentence, an error or a stop reason, and the service looks that up in its own lists.
+- Anything else ends the question as `failed`, `error`, and the helper is killed.
+
+Most sizes: an answer of the provider 64 MiB, all paused answers of a question together 64 MiB, the reply 64 MiB and 256 MiB once it is read.
+
+**Known limits.**
+
+- What the newest answer said and used is the helper's word. One that was taken over can write a false reply, or report too little and so send more requests than the amounts allow.
+- shirabe sets no limit to the helper's memory yet, on either system (issue #19). One that was taken over can use up the machine's for as long as it runs, and the system may then end other programs, the service among them. It is killed with its question, but for the case of the next point.
+- On macOS a helper that was taken over could sleep on after the service was killed by force, without a line to anything and with at most 60 s of processor time. The helper as it is written ends when its line does.
+- Look-ups have no helper.
+
 ### Its cost
 
 - The estimate is the look-up's without fetches. The size of the first request is `fixed_tokens` and `tokens_per_character` for each character of the texts and their labels; bytes, as in the look-up, would be too much for Japanese. An estimate must fit into what is left of the question's cost and of the month.
@@ -265,7 +304,7 @@ What does not fit ends the question as `failed` with the first of `time`, `cost`
 
 - One loop serves two places. With both at work each waits half as long for news.
 - A newest key counts only for a job of its own kind. An `ask` that was cut off can leave a key in `newest_talk` that a look-up takes later, and the other way round.
-- **Known limit until Issue 10:** both run in one process. If one ignores its stop for 60 s, the service aborts, and the other ends as `interrupted`.
+- **Known limit:** a look-up that ignores its stop for 60 s ends the service, and the talk beside it ends as `interrupted`. A helper of the talk that hangs does not do that to a look-up: it is killed, and the question waits at most 1 s for its end.
 
 ## The settings
 
@@ -281,7 +320,7 @@ What does not fit ends the question as `failed` with the first of `time`, `cost`
 
 ## Tests
 
-But for one in `src/connection.rs`, the tests use nothing of the library. That one puts faults in the place of the network and shows from which byte on a request counts as sent. The others take the paths of `shirabe` and `shirabe-stand-in` from Cargo's variables and run them as a caller would. Only those in `tests/connection.rs` need a port, on 127.0.0.1, and one in `tests/edges.rs` tries to connect there. None sends anything to the provider. None is skipped on either system but the two cases named below as Linux only.
+But for those in `src/`, the tests use nothing of the library. The one in `src/connection.rs` puts faults in the place of the network and shows from which byte on a request counts as sent. Those in `src/bounded.rs` and `src/talk.rs` play the helper over a socket pair and show what the service takes from it, each most size included. The others take the paths of `shirabe` and `shirabe-stand-in` from Cargo's variables and run them as a caller would. Those in `tests/connection.rs` and one in `tests/talk_bounds.rs` need a port, on 127.0.0.1, and one in `tests/edges.rs` tries to connect there. None sends anything to the provider. None is skipped on either system but the cases named below as Linux only.
 
 | Test | What it shows |
 | --- | --- |
@@ -295,6 +334,8 @@ But for one in `src/connection.rs`, the tests use nothing of the library. That o
 | `tests/connection.rs` | The HTTP client against a listener of the test: path and headers, `cancel` and the time limit close the connection, no redirect is followed, no proxy is used, errors are told apart |
 | `tests/edges.rs` | Rare turns of the look-up: a call left open by an earlier answer and a result without its call are not sent back; a page left out like this is not counted among the sources; a kept text is the page once the search winds down; a number of searches from before the search does not count; a service that fails during a request leaves its reservation; a key file that is too long is refused; a provider that cannot be reached costs nothing |
 | `tests/outputs.rs` | Each command in each state this program can reach, compared with `tests/fixtures/outputs/*.json`. D, F and times are replaced by fixed values of the same type, since they differ on each run and F would hold a machine's path |
+| `tests/talk_bounds.rs` | The helper. First, with nothing of shirabe, that the system can hold such limits at all. Then each forbidden act, on files, logins and sockets made for the test: done outside before and after, refused inside, also once the helper has become its own program again (macOS). Each layer of Linux alone, and a helper whose parent is not the one named (Linux only). No talk where an act succeeds, where the limits cannot be set and where the helper says nothing, while look-ups go on. The key is in the header alone, and nothing of the service's environment reaches the helper. `cancel`, the time limit and a killed service end a silent helper, each with its cost. What a helper may not say ends the question, and nothing it wrote is in the log. It needs the internet: one connection to the host of the crates, and a line to an address that leads to nobody |
+| `tests/talk_deaths.rs` | A helper that dies: before its first word or at the tries the talk is off, look-ups go on, and the reason says how far it came and how it ended. A panic inside the limits of macOS says its first line and ends the process in order. At a question that ends as `failed`, `error`, with what was reserved |
 | `tests/talk_edges.rs` | Rare cases of the talk: an error whose name is not in the provider's documents leaves no word of it in the log; settings that are far too long turn the talk off while look-ups go on; a hundred thousand sources are told apart in time, and as many results matched with their calls; what stands after the most characters is left out with its sources; an address with a malformed host is no source |
 | `tests/talk_kind.rs` | The talk, against a provider made of files. A call of any other tool, at the provider or here, is never run: programs named `makiba`, `gh`, `git` and `curl` stand ready and leave no trace. What is handed over goes out as material and counts with its labels. Parts and sources. Each limit at two values, and `met` for each. The month over `forget`, a restart, another currency and a file mended in between. Both kinds side by side. Each fault of `talk.toml` turns the talk off while look-ups go on. The log holds no word of the provider's. What the README gives as values, and as the line for a damaged file, is run as it stands. The outputs are compared with `tests/fixtures/outputs-talk/*.json` |
 
