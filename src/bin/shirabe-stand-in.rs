@@ -46,6 +46,7 @@
 //! | `dies-trying` | The same when it is to try the acts |
 //! | `panics-trying` | It panics when it is to try the acts |
 //! | `dies-after` | At a question it ends by a signal once its request is out |
+//! | `takes-memory` | At a question it takes more and more memory once its request is answered, up to 288 MiB, and then stops. Its limit is 256 MiB |
 //! | `tells` | It replies with its own arguments and environment |
 //! | `lies-<lie>` | At a question it does what it may not; see `lie` |
 //!
@@ -74,6 +75,18 @@ const TURN: Duration = Duration::from_millis(10);
 const NO_KEY: &str = "stand-in-key";
 /// The command of the helpers that are not those of shirabe.
 const HELPER: &str = "stand-in-helper";
+const TAKES_MEMORY: &str = "takes-memory";
+/// What it takes at a time.
+const MEMORY_PIECE: usize = 16 << 20;
+
+/// The limit to the memory of this helper, in bytes.
+fn memory_of(which: &str) -> u64 {
+    if which == TAKES_MEMORY {
+        256 << 20
+    } else {
+        helper::MOST_MEMORY
+    }
+}
 
 struct Steered {
     home: PathBuf,
@@ -124,7 +137,8 @@ impl Steered {
                     "unset" => Around::Missing,
                     _ => Around::Bounds,
                 };
-                Helper::stand_in(HELPER, &[which.trim()], around)
+                let which = which.trim();
+                Helper::stand_in(HELPER, &[which], around).with_memory(memory_of(which))
             }
         };
         if let Some(port) = self.read("talk-port") {
@@ -334,7 +348,7 @@ fn help(parent: i32, which: &str) -> io::Result<()> {
     // The first process of the system started no helper.
     let parent = if which == "wrong-parent" { 1 } else { parent };
     // SAFETY: this process has only read its arguments until now.
-    let mut line = unsafe { helper::enter(parent, hold) }?;
+    let mut line = unsafe { helper::enter(parent, hold, memory_of(which)) }?;
     let job = helper::next_job(&mut line)?;
     if job.is_made_up {
         return helper::converse(&mut line, &job);
@@ -345,6 +359,14 @@ fn help(parent: i32, which: &str) -> io::Result<()> {
         "dies-after" => {
             ask(&mut line, FIRST, "")?;
             process::abort();
+        }
+        TAKES_MEMORY => {
+            // Its request is sent and reserved by then, and never settled.
+            ask(&mut line, FIRST, "")?;
+            // It ends by itself, so that no machine is filled without a limit.
+            let taken: Vec<_> = (0..18).map(|_| vec![1_u8; MEMORY_PIECE]).collect();
+            wait_for_end(&mut line)?;
+            drop(std::hint::black_box(taken));
         }
         "tells" => {
             let told: Vec<_> = env::args()

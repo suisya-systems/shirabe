@@ -25,7 +25,7 @@ use crate::conversation::{
 use crate::folder;
 use crate::job::Reason;
 use crate::lookup::{Purse, Stop};
-use crate::page::{beginning, length, shown_title, web_address};
+use crate::page::{MOST_FOR_SITE, beginning, length, shown_title, web_address};
 use crate::settings::{Prices, TalkAsking};
 use crate::stream::{self, Answer, Block, Usage};
 
@@ -350,7 +350,9 @@ impl Reply {
                     }
                     // Only the scheme and the host are left of one that was cut.
                     let (_, site) = address.split_once("://")?;
-                    if web.cut && site.contains(['/', '?', '#', '\\', '@']) {
+                    let is_site =
+                        !site.contains(['/', '?', '#', '\\', '@']) && length(site) <= MOST_FOR_SITE;
+                    if web.cut && !is_site {
                         return None;
                     }
                     let size = web.address.len() + web.title.len();
@@ -1125,6 +1127,19 @@ mod tests {
         }
         let text = part("explained", "x");
         assert!(Reply::read(text.as_bytes(), &[], 10).is_none());
+    }
+
+    /// The program itself leaves a host of at most 250 characters of an address
+    /// that it cut.
+    #[test]
+    fn of_a_cut_address_no_longer_host_is_taken_than_this_program_leaves() {
+        let cases = [(250, true, true), (251, true, false), (251, false, true)];
+        for (length, is_cut, is_taken) in cases {
+            let address = format!("http://{}", "b".repeat(length));
+            let web = json!({"web": {"title": "", "address": address, "cut": is_cut}}).to_string();
+            let reply = read(&[&part("cited", "12345"), &web], MOST_OF_REPLY);
+            assert_eq!(reply.is_some(), is_taken, "{length}, {is_cut}");
+        }
     }
 
     #[test]
