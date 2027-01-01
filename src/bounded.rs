@@ -2190,6 +2190,10 @@ data: {{"type":"message_stop"}}
         }
 
         fn end(&mut self) {
+            self.kill_only();
+        }
+
+        fn kill_only(&mut self) {
             self.is_ended = true;
         }
 
