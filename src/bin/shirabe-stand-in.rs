@@ -27,24 +27,49 @@
 //!
 //! The talk always asks such a provider, by files of its own with numbers of
 //! their own: `talk-replies/<n>`, `talk-requests/<n>.json` and
-//! `talk-requests/<n>.reserved`.
+//! `talk-requests/<n>.reserved`. An answer with the status `200 broken` breaks
+//! off after its body. Two more files are for the talk alone:
+//!
+//! | File | Meaning |
+//! | --- | --- |
+//! | `talk-port` | Requests go to a listener on this port of 127.0.0.1 |
+//! | `bounds` | Which helper reads the answers; without it that of shirabe. Read at the start and at each question |
+//!
+//! | Helper | What it does |
+//! | --- | --- |
+//! | `none` | It has no bounds |
+//! | `unset` | Its bounds cannot be set |
+//! | `silent-start` | It says nothing at all |
+//! | `silent-before` | At a question it stops before it asks for the first request |
+//! | `silent-after` | At a question it stops once its request is out |
+//! | `tells` | It replies with its own arguments and environment |
+//! | `lies-<lie>` | At a question it does what it may not; see `lie` |
+//!
+//! `shirabe-stand-in try-bounds <where>` reads acts from stdin, as JSON, and
+//! prints how each ended: `outside`, in the helper of shirabe (`all`), in that
+//! after it became its own program again (`again`), or with one layer of the
+//! bounds of Linux alone (`files`, `calls`). With `wrong-parent` the helper gets
+//! the number of a process that did not start it.
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{Cursor, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use shirabe::helper::{self, Act, Around, Hold, Unheld, says, told};
 use shirabe::{
-    Amount, Connection, Http, Key, Line, LookUp, Order, Pace, Provider, Purse, Reason, Reply, Sent,
-    Stop, Talk, TalkOrder,
+    Amount, Connection, Helper, Http, Key, Line, LookUp, Order, Pace, Provider, Purse, Reason,
+    Reply, Sent, Stop, Talk, TalkOrder,
 };
 
 const TURN: Duration = Duration::from_millis(10);
 const NO_KEY: &str = "stand-in-key";
+/// The command of the helpers that are not those of shirabe.
+const HELPER: &str = "stand-in-helper";
 
 struct Steered {
     home: PathBuf,
@@ -80,11 +105,40 @@ impl Steered {
                 home: self.home.clone(),
                 files: LOOK_UP,
             };
-            return Some(Provider::stand_in(NO_KEY, line));
+            return Some(Provider::stand_in(NO_KEY, line, of_shirabe()));
         }
         let port = self.read("port")?.trim().parse().ok()?;
-        Some(Provider::stand_in(NO_KEY, Http::local(port)))
+        Some(Provider::stand_in(NO_KEY, Http::local(port), of_shirabe()))
     }
+
+    fn talk_provider(&self) -> Provider {
+        let helper = match self.read("bounds") {
+            None => of_shirabe(),
+            Some(which) => {
+                let around = match which.trim() {
+                    "none" => Around::Nothing,
+                    "unset" => Around::Missing,
+                    _ => Around::Bounds,
+                };
+                Helper::stand_in(HELPER, &[which.trim()], around)
+            }
+        };
+        if let Some(port) = self.read("talk-port") {
+            // A wrong number is a fault of the test, and nobody listens at 0.
+            let port = port.trim().parse().unwrap_or(0);
+            return Provider::stand_in(NO_KEY, Http::local(port), helper);
+        }
+        let line = Scripted {
+            home: self.home.clone(),
+            files: TALK,
+        };
+        Provider::stand_in(NO_KEY, line, helper)
+    }
+}
+
+/// The one that the shipped program starts.
+fn of_shirabe() -> Helper {
+    Helper::stand_in(helper::COMMAND, &[], Around::Bounds)
 }
 
 impl LookUp for Steered {
@@ -121,11 +175,11 @@ impl LookUp for Steered {
 
 impl Talk for Steered {
     fn answer(&self, order: &TalkOrder, purse: &Purse, stop: &Stop) -> Result<Reply, Reason> {
-        let line = Scripted {
-            home: self.home.clone(),
-            files: TALK,
-        };
-        Provider::stand_in(NO_KEY, line).answer(order, purse, stop)
+        self.talk_provider().answer(order, purse, stop)
+    }
+
+    fn check(&self, folder: &Path, home: &Path) -> Result<(), String> {
+        self.talk_provider().check(folder, home)
     }
 }
 
@@ -210,10 +264,17 @@ impl Connection for Script {
         loop {
             if let Ok(reply) = fs::read_to_string(&reply) {
                 let (status, body) = reply.split_once('\n').unwrap_or((&reply, ""));
+                let body = Cursor::new(body.to_owned());
+                if status == "200 broken" {
+                    return Sent::Answered {
+                        status: 200,
+                        body: Box::new(body.chain(Broken)),
+                    };
+                }
                 return match status.parse() {
                     Ok(status) => Sent::Answered {
                         status,
-                        body: Box::new(Cursor::new(body.to_owned())),
+                        body: Box::new(body),
                     },
                     Err(_) => Sent::Broken,
                 };
@@ -225,7 +286,221 @@ impl Connection for Script {
     }
 }
 
+/// A connection that was lost.
+struct Broken;
+
+impl Read for Broken {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
+}
+
+fn wrong(what: &str) -> io::Error {
+    io::Error::other(what.to_owned())
+}
+
+/// A helper that is not as that of shirabe.
+fn help(parent: i32, which: &str) -> io::Result<()> {
+    let hold = match which {
+        "silent-start" => return wait_for_end(&mut helper::Line::handed()),
+        "unset" => {
+            let mut line = helper::Line::handed();
+            helper::tell_held(&mut line, Some(Unheld::Landlock))?;
+            return wait_for_end(&mut line);
+        }
+        "none" => Hold::Nothing,
+        "files" => Hold::Files,
+        "calls" => Hold::Calls,
+        _ => Hold::All,
+    };
+    // The first process of the system started no helper.
+    let parent = if which == "wrong-parent" { 1 } else { parent };
+    let mut line = helper::enter(parent, hold)?;
+    let job = helper::next_job(&mut line)?;
+    if job.is_made_up {
+        return helper::converse(&mut line, &job);
+    }
+    match which {
+        "silent-before" => {}
+        "silent-after" => drop(ask(&mut line, FIRST, "")?),
+        "tells" => {
+            let told: Vec<_> = env::args()
+                .chain(env::vars().map(|(name, value)| format!("{name}={value}")))
+                .collect();
+            answered(&mut line, FIRST, "")?;
+            let text = told.join("\n");
+            let part = json!({"part": {"kind": "explained", "text": text}});
+            line.send(says::REPLY, format!("{part}\n").as_bytes())?;
+        }
+        _ => {
+            let lie_told = which.strip_prefix("lies-").ok_or(wrong("no such helper"))?;
+            lie(&mut line, lie_told)?;
+        }
+    }
+    wait_for_end(&mut line)
+}
+
+/// Until the service lets go of it.
+fn wait_for_end(line: &mut helper::Line) -> io::Result<()> {
+    while line.receive().is_ok() {}
+    Ok(())
+}
+
+/// The steps of a question, as they stand on the line.
+const FIRST: u8 = 0;
+const GO_ON: u8 = 1;
+const WRITE_UP: u8 = 2;
+
+fn ask(line: &mut helper::Line, step: u8, said: &str) -> io::Result<(u8, Vec<u8>)> {
+    line.send(says::ASK, &[&[step], said.as_bytes()].concat())?;
+    line.receive()
+}
+
+/// Reads an answer until it ends or breaks off.
+fn read(line: &mut helper::Line) -> io::Result<()> {
+    loop {
+        line.send(says::MORE, &[])?;
+        match line.receive()? {
+            (told::PIECE, piece) if !piece.is_empty() => {}
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// As the tests have it: 100 tokens read, 20 and 30 of the cache, 40 written.
+fn settle(line: &mut helper::Line, figures: Value) -> io::Result<()> {
+    let used = json!({"figures": figures, "stop_reason": "pause_turn", "results": 0});
+    line.send(says::SETTLE, used.to_string().as_bytes())?;
+    line.receive().map(drop)
+}
+
+/// A whole request with its answer.
+fn answered(line: &mut helper::Line, step: u8, said: &str) -> io::Result<()> {
+    ask(line, step, said)?;
+    read(line)?;
+    settle(line, json!([100, 20, 30, 40, 0]))
+}
+
+const TEXT: &str = r#"[{"type":"text","text":"x"}]"#;
+const REPLY: &[u8] = b"{\"part\":{\"kind\":\"explained\",\"text\":\"x\"}}\n";
+
+/// What a helper that was taken over might try.
+fn lie(line: &mut helper::Line, which: &str) -> io::Result<()> {
+    let go_on = |line: &mut helper::Line, said: &str| {
+        answered(line, FIRST, "")?;
+        ask(line, GO_ON, said).map(drop)
+    };
+    match which {
+        "first-with-more" => ask(line, FIRST, TEXT).map(drop),
+        "empty" => go_on(line, "[]"),
+        "other-kind" => go_on(line, r#"[{"type":"image"}]"#),
+        "other-tool" => go_on(
+            line,
+            r#"[{"type":"server_tool_use","id":"a","name":"bash","input":{}}]"#,
+        ),
+        // That the conversation is smaller than the question was.
+        "small" => {
+            ask(line, FIRST, "")?;
+            read(line)?;
+            settle(line, json!([1, 0, 0, 0, 0]))?;
+            ask(line, GO_ON, TEXT)?;
+            line.send(says::REPLY, REPLY)
+        }
+        "second-write-up" => {
+            answered(line, FIRST, "")?;
+            answered(line, WRITE_UP, TEXT)?;
+            ask(line, WRITE_UP, TEXT).map(drop)
+        }
+        "label" => {
+            answered(line, FIRST, "")?;
+            let part = json!({"part": {"kind": "cited", "text": "x"}});
+            let label = json!({"handed": {"handed": "decision", "number": 1}});
+            line.send(says::REPLY, format!("{part}\n{label}\n").as_bytes())
+        }
+        "ask-too-early" => {
+            answered(line, FIRST, "")?;
+            ask(line, GO_ON, TEXT)?;
+            ask(line, GO_ON, TEXT).map(drop)
+        }
+        "reply-too-early" => {
+            answered(line, FIRST, "")?;
+            ask(line, GO_ON, TEXT)?;
+            line.send(says::REPLY, REPLY)
+        }
+        // Also for an answer that is too long, which is ended like one that
+        // breaks off.
+        "settle-after-the-end" => {
+            ask(line, FIRST, "")?;
+            read(line)?;
+            read(line)?;
+            settle(line, json!([1, 0, 0, 0, 0]))
+        }
+        "figures" => {
+            ask(line, FIRST, "")?;
+            read(line)?;
+            settle(line, json!(["MARKED-TEXT", 0, 0, 0, 0]))
+        }
+        _ => Err(wrong("no such lie")),
+    }
+}
+
+/// Prints how each act ended, or says why none was tried.
+fn try_bounds(place: &str) -> Result<(), String> {
+    let text = io::read_to_string(io::stdin()).map_err(|error| error.to_string())?;
+    let acts: Vec<(String, String, String)> =
+        serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    let acts: Vec<Act> = acts
+        .into_iter()
+        .map(|(verb, target, mark)| Act { verb, target, mark })
+        .collect();
+    let ends = if place == "outside" {
+        let parent = std::os::unix::process::parent_id() as i32;
+        acts.iter().map(|act| helper::end_of(act, parent)).collect()
+    } else {
+        helper::keep_descriptors().map_err(|error| error.to_string())?;
+        let helper = match place {
+            "all" | "again" => of_shirabe(),
+            place => Helper::stand_in(HELPER, &[place], Around::Bounds),
+        };
+        let mut running = helper.start(Instant::now() + Duration::from_secs(30))?;
+        if place == "again" {
+            become_again(&mut running.line).map_err(|error| error.to_string())?;
+        }
+        helper::tried(&mut running.line, &acts)?
+    };
+    println!("{}", json!(ends));
+    Ok(())
+}
+
+/// The new program then begins as the first one did.
+fn become_again(line: &mut helper::Line) -> io::Result<()> {
+    let program = env::current_exe()?.canonicalize()?;
+    let program = program.to_str().ok_or(wrong("its path is not UTF-8"))?;
+    line.receive()?;
+    let acts = json!([["become", program, helper::COMMAND]]);
+    line.send(told::TRY, acts.to_string().as_bytes())
+}
+
 fn main() -> ExitCode {
+    let words: Vec<String> = env::args().skip(1).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words[..] {
+        [HELPER, parent, which] => {
+            let end = parent
+                .parse()
+                .map_err(|_| wrong("no parent"))
+                .and_then(|parent| help(parent, which));
+            return ExitCode::from(u8::from(end.is_err()));
+        }
+        ["try-bounds", place] => {
+            if let Err(why) = try_bounds(place) {
+                eprintln!("{why}");
+                process::exit(1);
+            }
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     let steered = Steered {
         home: PathBuf::from(env::var_os("HOME").unwrap_or_default()),
     };

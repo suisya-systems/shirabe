@@ -148,12 +148,28 @@ pub enum Kind {
     Unreadable,
     Zero,
     Negative,
+    /// Of the bounds alone, which are no setting.
+    NotHeld,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fault {
     pub setting: String,
     pub kind: Kind,
+    /// Only where the kind does not say it all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl Fault {
+    /// The system does not keep the talk's process in its bounds.
+    pub fn of_bounds(why: String) -> Fault {
+        Fault {
+            setting: "bounds".into(),
+            kind: Kind::NotHeld,
+            why: Some(why),
+        }
+    }
 }
 
 impl fmt::Display for Fault {
@@ -163,6 +179,10 @@ impl fmt::Display for Fault {
             Kind::Unreadable => "unreadable",
             Kind::Zero => "zero",
             Kind::Negative => "negative",
+            Kind::NotHeld => {
+                let why = self.why.as_deref().unwrap_or("it is not known why");
+                return write!(f, "its bounds do not hold: {why}");
+            }
         };
         write!(f, "{} is {kind}", self.setting)
     }
@@ -283,6 +303,7 @@ fn all<T>(names: &[&str], kind: Kind, remark: String) -> Read<T> {
     let fault = |name: &&str| Fault {
         setting: (*name).into(),
         kind,
+        why: None,
     };
     Read {
         settings: Err(names.iter().map(fault).collect()),
@@ -417,6 +438,7 @@ impl Found<'_> {
                 self.faults.push(Fault {
                     setting: name.into(),
                     kind,
+                    why: None,
                 });
             })
             .ok()
