@@ -133,9 +133,13 @@ pub fn keep_descriptors() -> io::Result<()> {
 
 /// The first act of the talk's process. The service may have opened one at the
 /// very moment of the start: macOS marks a new socket in a second call only.
-pub fn close_descriptors() {
+///
+/// # Safety
+///
+/// Nothing in this process may own a descriptor but the first three.
+pub unsafe fn close_descriptors() {
     for number in 3..MOST_OPEN {
-        // SAFETY: nothing of this process is open yet but the first three.
+        // SAFETY: nobody owns it, as the caller says.
         unsafe { close(number) };
     }
 }
@@ -639,13 +643,15 @@ mod tests {
         // others touch no memory.
         unsafe {
             when(getrlimit(RLIMIT_NOFILE, &mut limit) == 0).unwrap();
-            limit.current = HIGH as u64 + 1;
+            // As high as the system lets it be.
+            limit.current = limit.most.min(HIGH as u64 + 1);
             when(setrlimit(RLIMIT_NOFILE, &limit) == 0).unwrap();
+            let high = limit.current as c_int - 1;
             let low = fcntl(1, F_DUPFD, 3);
-            assert_eq!(fcntl(1, F_DUPFD, HIGH), HIGH);
-            assert_eq!((fcntl(low, F_GETFD), fcntl(HIGH, F_GETFD)), (0, 0));
+            assert_eq!(fcntl(1, F_DUPFD, high), high);
+            assert_eq!((fcntl(low, F_GETFD), fcntl(high, F_GETFD)), (0, 0));
             keep_descriptors().unwrap();
-            assert_eq!((fcntl(low, F_GETFD), fcntl(HIGH, F_GETFD)), (1, 1));
+            assert_eq!((fcntl(low, F_GETFD), fcntl(high, F_GETFD)), (1, 1));
         }
         println!("both are marked");
     }

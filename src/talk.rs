@@ -206,8 +206,20 @@ pub struct Reply {
 struct Part {
     kind: PartKind,
     text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "without_empty_places"
+    )]
     sources: Vec<Source>,
+}
+
+/// From its file a reply takes no more memory than from the helper: a list with
+/// one source would else keep places for four.
+fn without_empty_places<'de, D: Deserializer<'de>>(list: D) -> Result<Vec<Source>, D::Error> {
+    let mut sources = Vec::deserialize(list)?;
+    sources.shrink_to_fit();
+    Ok(sources)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1121,6 +1133,19 @@ mod tests {
         let count = MOST_SAID / shortest.len();
         let places = count.next_power_of_two() * size_of::<Source>();
         assert!(places + count * "http://b".len() < MOST_OF_REPLY);
+    }
+
+    /// The service reads the file of a job again and again.
+    #[test]
+    fn a_reply_takes_no_more_memory_from_its_file() {
+        let cited = part("cited", "x");
+        let labels = order().question.labels();
+        let text = [&*cited, SUMMARY].repeat(10_000).join("\n") + "\n";
+        let (reply, held) = most_held(|| Reply::read(text.as_bytes(), &labels, 10_000));
+        let file = json!(reply.unwrap()).to_string();
+        let (again, held_again) = most_held(|| serde_json::from_str::<Reply>(&file));
+        assert_eq!(again.unwrap().parts.len(), 10_000);
+        assert!(held_again <= held + held / 100, "{held_again}, not {held}");
     }
 
     #[test]

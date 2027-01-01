@@ -98,8 +98,13 @@ pub struct Line {
 
 impl Line {
     /// The helper's end, which the service put in the place of its stdin.
-    pub fn handed() -> Line {
-        // SAFETY: nothing else of this process uses descriptor 0.
+    ///
+    /// # Safety
+    ///
+    /// Descriptor 0 must be open, and nothing else of this process may use it:
+    /// the line owns it from here on and closes it.
+    pub unsafe fn handed() -> Line {
+        // SAFETY: nobody else uses it, as the caller says.
         let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(0) });
         Line { stream, ends: None }
     }
@@ -925,7 +930,8 @@ fn known_end(why: String) -> &'static str {
 pub(crate) fn help(parent: Option<i32>) -> ExitCode {
     let end = parent
         .ok_or_else(|| io::Error::other("no parent is named"))
-        .and_then(|parent| enter(parent, Hold::All))
+        // SAFETY: this process has only read its arguments until now.
+        .and_then(|parent| unsafe { enter(parent, Hold::All) })
         .and_then(|mut line| {
             let job = next_job(&mut line)?;
             converse(&mut line, &job)
@@ -938,8 +944,14 @@ pub(crate) fn help(parent: Option<i32>) -> ExitCode {
 }
 
 /// Sets the bounds, says so, and tries the acts that the service names.
-pub fn enter(parent: i32, hold: Hold) -> io::Result<Line> {
-    bounds::close_descriptors();
+///
+/// # Safety
+///
+/// It must be the first act of a process that the service started as a helper:
+/// nothing in it may own a descriptor or use descriptor 0.
+pub unsafe fn enter(parent: i32, hold: Hold) -> io::Result<Line> {
+    // SAFETY: nobody owns one, as the caller says.
+    unsafe { bounds::close_descriptors() };
     bounds::limit_processor_time()?;
     bounds::end_with_parent()?;
     // It may have died before the kernel was asked to watch it.
@@ -947,7 +959,8 @@ pub fn enter(parent: i32, hold: Hold) -> io::Result<Line> {
         return Err(io::Error::other("its parent is gone"));
     }
     let held = bounds::hold(hold);
-    let mut line = Line::handed();
+    // SAFETY: nobody uses descriptor 0, as the caller says.
+    let mut line = unsafe { Line::handed() };
     tell_held(&mut line, held.err())?;
     held.map_err(|why| io::Error::other(why.why()))?;
     try_acts(&mut line, parent)?;

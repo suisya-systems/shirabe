@@ -299,12 +299,15 @@ fn wrong(what: &str) -> io::Error {
     io::Error::other(what.to_owned())
 }
 
-/// A helper that is not as that of shirabe.
+/// A helper that is not as that of shirabe. It is the first act of its process,
+/// which makes only one of the lines below.
 fn help(parent: i32, which: &str) -> io::Result<()> {
     let hold = match which {
-        "silent-start" => return wait_for_end(&mut helper::Line::handed()),
+        // SAFETY: nothing else of this process uses descriptor 0.
+        "silent-start" => return wait_for_end(&mut unsafe { helper::Line::handed() }),
         "unset" => {
-            let mut line = helper::Line::handed();
+            // SAFETY: nothing else of this process uses descriptor 0.
+            let mut line = unsafe { helper::Line::handed() };
             helper::tell_held(&mut line, Some(Unheld::Landlock))?;
             return wait_for_end(&mut line);
         }
@@ -315,7 +318,8 @@ fn help(parent: i32, which: &str) -> io::Result<()> {
     };
     // The first process of the system started no helper.
     let parent = if which == "wrong-parent" { 1 } else { parent };
-    let mut line = helper::enter(parent, hold)?;
+    // SAFETY: this process has only read its arguments until now.
+    let mut line = unsafe { helper::enter(parent, hold) }?;
     let job = helper::next_job(&mut line)?;
     if job.is_made_up {
         return helper::converse(&mut line, &job);
