@@ -80,6 +80,8 @@ const RLIMIT_CPU: c_int = 0;
 const RLIMIT_NOFILE: c_int = if cfg!(target_os = "macos") { 8 } else { 7 };
 const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
+/// The error for a descriptor that is not open.
+const EBADF: c_int = 9;
 
 unsafe extern "C" {
     fn getrlimit(resource: c_int, limit: *mut ResourceLimit) -> c_int;
@@ -107,9 +109,14 @@ pub fn keep_descriptors() -> io::Result<()> {
         if let Some(number) = name.to_str().and_then(|name| name.parse::<c_int>().ok())
             && number > 2
         {
-            // One that is gone by now, such as that of this list, is no fault.
             // SAFETY: this command sets a mark and touches no memory.
-            unsafe { fcntl(number, F_SETFD, FD_CLOEXEC) };
+            let marked = when(unsafe { fcntl(number, F_SETFD, FD_CLOEXEC) } != -1);
+            // One that is gone by now, such as that of this list, is no fault.
+            if let Err(error) = marked
+                && error.raw_os_error() != Some(EBADF)
+            {
+                return Err(error);
+            }
         }
     }
     let mut limit = ResourceLimit {
@@ -596,4 +603,50 @@ pub fn moved(path: impl AsRef<Path>) -> PathBuf {
     let mut name = path.as_ref().as_os_str().to_owned();
     name.push(".moved");
     name.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROLE: &str = "SHIRABE_TEST_KEEPS";
+
+    /// Each descriptor is marked, one above those that the helper closes too.
+    /// A process of its own does it, since it changes the whole process.
+    #[test]
+    fn a_descriptor_with_a_high_number_is_marked_too() {
+        const F_DUPFD: c_int = 0;
+        const F_GETFD: c_int = 1;
+        const HIGH: c_int = 2 * MOST_OPEN;
+
+        if std::env::var_os(ROLE).is_none() {
+            let end = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("bounds::tests::a_descriptor_with_a_high_number_is_marked_too")
+                .env(ROLE, "")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&end.stdout);
+            assert!(end.status.success(), "{end:?}");
+            assert!(said.contains("both are marked"), "{said}");
+            return;
+        }
+        let mut limit = ResourceLimit {
+            current: 0,
+            most: 0,
+        };
+        // SAFETY: `limit` has the C layout and outlives its calls, and the
+        // others touch no memory.
+        unsafe {
+            when(getrlimit(RLIMIT_NOFILE, &mut limit) == 0).unwrap();
+            limit.current = HIGH as u64 + 1;
+            when(setrlimit(RLIMIT_NOFILE, &limit) == 0).unwrap();
+            let low = fcntl(1, F_DUPFD, 3);
+            assert_eq!(fcntl(1, F_DUPFD, HIGH), HIGH);
+            assert_eq!((fcntl(low, F_GETFD), fcntl(HIGH, F_GETFD)), (0, 0));
+            keep_descriptors().unwrap();
+            assert_eq!((fcntl(low, F_GETFD), fcntl(HIGH, F_GETFD)), (1, 1));
+        }
+        println!("both are marked");
+    }
 }

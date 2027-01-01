@@ -638,17 +638,12 @@ fn attend(
         characters: order.characters,
         is_made_up,
     };
-    let mut answer = (told::JOB, json!(job).to_string().into_bytes());
-    loop {
-        let next = line
-            .send(answer.0, &answer.1)
-            .and_then(|()| line.receive())
-            .map_err(|error| at.lost(&error))?;
-        answer = match at.take(next.0, next.1)? {
-            Next::Say(kind, bytes) => (kind, bytes),
-            Next::Done(reply) => return Ok(reply),
-        };
+    let end = at.talk_over(line, &job);
+    // Whatever ended the question: what is reserved counts, and the log says so.
+    if let Some(answer) = at.under_way.take() {
+        at.log_without_answer(answer.estimate);
     }
+    end
 }
 
 enum Next {
@@ -670,6 +665,20 @@ struct Attending<'a, D> {
 }
 
 impl<D: Desk> Attending<'_, D> {
+    fn talk_over(&mut self, line: &mut Line, job: &Job) -> Result<Reply, Reason> {
+        let mut answer = (told::JOB, json!(job).to_string().into_bytes());
+        loop {
+            let next = line
+                .send(answer.0, &answer.1)
+                .and_then(|()| line.receive())
+                .map_err(|error| self.lost(&error))?;
+            answer = match self.take(next.0, next.1)? {
+                Next::Say(kind, bytes) => (kind, bytes),
+                Next::Done(reply) => return Ok(reply),
+            };
+        }
+    }
+
     /// What the helper says, and what follows from it. An error ends the
     /// question; what is reserved then counts.
     fn take(&mut self, kind: u8, bytes: Vec<u8>) -> Result<Next, Reason> {
@@ -810,8 +819,10 @@ impl<D: Desk> Attending<'_, D> {
 
     fn settle(&mut self, bytes: &[u8]) -> Result<Next, Reason> {
         let is_read = |it: &mut UnderWay| it.status == 200 && it.read > 0 && !it.is_broken;
-        let used = serde_json::from_slice::<Used>(bytes).ok();
-        let (Some(answer), Some(used)) = (self.under_way.take_if(is_read), used) else {
+        let Ok(used) = serde_json::from_slice::<Used>(bytes) else {
+            return Err(self.against_rules());
+        };
+        let Some(answer) = self.under_way.take_if(is_read) else {
             return Err(self.against_rules());
         };
         let (cost, line) = self.requests.settle(answer.estimate, &used);
@@ -823,7 +834,7 @@ impl<D: Desk> Attending<'_, D> {
 
     fn end(&mut self, why: Why) -> Reason {
         let status = self.under_way.as_ref().map(|it| it.status);
-        let reason = match (why, status) {
+        match (why, status) {
             (Why::Unsent, None) if !self.met.is_empty() => talk::first_of(&self.met),
             (Why::Broken(name), Some(200)) => {
                 let name = known_end(name);
@@ -847,12 +858,8 @@ impl<D: Desk> Attending<'_, D> {
             (Why::NoText, None) => self.failed("it wrote no answer"),
             (Why::NoUsage, None) => self.failed("its answer says not what it used"),
             (Why::NoAnswer, None) => self.failed("it gave no answer"),
-            _ => return self.against_rules(),
-        };
-        if let Some(answer) = self.under_way.take() {
-            self.log_without_answer(answer.estimate);
+            _ => self.against_rules(),
         }
-        reason
     }
 
     fn failed(&mut self, why: &str) -> Reason {
@@ -1245,10 +1252,12 @@ mod tests {
             let is_allowed_end = said[0] == (says::END, b"\"no_answer\"");
             let wanted = if is_allowed_end { 0 } else { said.len() - 1 };
             assert_eq!(told.len(), wanted, "{number}");
-            if !is_allowed_end {
-                assert_eq!(played.log.last().unwrap(), AGAINST_RULES, "{number}");
-            }
-            assert!(!played.log.concat().contains("MARKED"), "{number}");
+            let log = played.log.concat();
+            assert_eq!(log.contains(AGAINST_RULES), !is_allowed_end, "{number}");
+            // Each request has its line, whatever ended it.
+            let lines = log.matches("talk request: estimate ").count();
+            assert_eq!(lines, requests, "{number}: {log}");
+            assert!(!log.contains("MARKED"), "{number}");
         }
     }
 
@@ -1409,6 +1418,27 @@ mod tests {
         });
         assert!(end == Err(Reason::Error));
         assert!(played.log[0].contains("is gone"));
+        assert_eq!(played.log.len(), 1);
+
+        // Gone, and silent until the time is up, with a request under way.
+        for (ends, reason) in [
+            (LATER, Reason::Error),
+            (Duration::from_millis(300), Reason::Time),
+        ] {
+            let mut played = Played::ready();
+            let end = played.against(ends, |mut line| {
+                line.receive_only(told::JOB).unwrap();
+                line.send(says::ASK, &ask(Step::First, "")).unwrap();
+                line.receive_only(told::STATUS).unwrap();
+                if reason == Reason::Time {
+                    let _ = line.receive();
+                }
+            });
+            assert!(end == Err(reason));
+            assert_eq!(played.settled, []);
+            let last = played.log.last().unwrap();
+            assert!(last.ends_with("no whole answer"), "{last}");
+        }
 
         let mut played = Played::ready();
         let end = played.against(LATER, |mut line| {

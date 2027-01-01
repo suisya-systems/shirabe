@@ -310,15 +310,16 @@ impl Reply {
             let (source, size) = match serde_json::from_slice(line).ok()? {
                 Written::Part { kind, text } => {
                     left = left.checked_sub(length(&text) as u64)?;
-                    room = room.checked_sub(size_of::<Part>() + text.len())?;
+                    room = room.checked_sub(text.len())?;
                     if text.is_empty() || !reply.parts.last().is_none_or(Part::is_whole) {
                         return None;
                     }
-                    reply.parts.push(Part {
+                    let part = Part {
                         kind,
                         text,
                         sources: Vec::new(),
-                    });
+                    };
+                    push_within(&mut reply.parts, part, &mut room)?;
                     continue;
                 }
                 // The service itself knows the others.
@@ -339,12 +340,24 @@ impl Reply {
                     (Source::Web { web }, size)
                 }
             };
-            room = room.checked_sub(size_of::<Source>() + size)?;
-            reply.parts.last_mut()?.sources.push(source);
+            room = room.checked_sub(size)?;
+            push_within(&mut reply.parts.last_mut()?.sources, source, &mut room)?;
         }
         let is_whole = !reply.parts.is_empty() && reply.parts.iter().all(Part::is_whole);
         is_whole.then_some(reply)
     }
+}
+
+/// Adds it if the list has or gets a place for it. Each place counts from the
+/// moment the list takes it, whether something stands there or not.
+fn push_within<T>(list: &mut Vec<T>, it: T, room: &mut usize) -> Option<()> {
+    if list.len() == list.capacity() {
+        let more = list.len().max(1);
+        *room = room.checked_sub(more.checked_mul(size_of::<T>())?)?;
+        list.reserve_exact(more);
+    }
+    list.push(it);
+    Some(())
 }
 
 impl Part {
@@ -498,12 +511,12 @@ impl Requests<'_> {
         let given: Vec<&str> = match step {
             Step::First if !said.is_empty() => return None,
             _ if said.is_empty() && step != Step::GoOn => Vec::new(),
-            Step::WriteUp => said.split('\n').collect(),
-            _ => vec![&said],
+            // Looked at before they are listed: the list of as many empty ones
+            // as fit into the line would take gigabytes.
+            Step::WriteUp if said.split('\n').all(may_be_said) => said.split('\n').collect(),
+            Step::GoOn if may_be_said(&said) => vec![&said],
+            _ => return None,
         };
-        if !given.iter().all(|answer| may_be_said(answer)) {
-            return None;
-        }
         let before: &[String] = if step == Step::GoOn { &self.said } else { &[] };
         let answers: Vec<&str> = before.iter().map(String::as_str).chain(given).collect();
         if answers.iter().map(|it| it.len()).sum::<usize>() > MOST_SAID {
@@ -978,7 +991,58 @@ fn source(citation: &Value, handed: &[Handed]) -> Option<Source> {
 /// What the service takes from the helper.
 #[cfg(test)]
 mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
     use super::*;
+
+    /// The system's allocator, with a count of what each thread holds.
+    struct Counted;
+
+    thread_local! {
+        static HELD: Cell<isize> = const { Cell::new(0) };
+        static MOST: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn count(more: usize, less: usize) {
+        let held = HELD.get() + more as isize - less as isize;
+        HELD.set(held);
+        MOST.set(MOST.get().max(held));
+    }
+
+    #[global_allocator]
+    static COUNTED: Counted = Counted;
+
+    // SAFETY: each call is handed on to the system's allocator as it is.
+    unsafe impl GlobalAlloc for Counted {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count(layout.size(), 0);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count(layout.size(), 0);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            count(0, layout.size());
+            unsafe { System.dealloc(at, layout) }
+        }
+
+        unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            count(size, layout.size());
+            unsafe { System.realloc(at, layout, size) }
+        }
+    }
+
+    /// The most bytes that this thread held for it at one time.
+    fn most_held<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let before = HELD.get();
+        MOST.set(before);
+        let it = work();
+        (it, (MOST.get() - before) as usize)
+    }
 
     const SUMMARY: &str = r#"{"handed":{"handed":"summary"}}"#;
     const WEB: &str = r#"{"web":{"title":"","address":"http://b"}}"#;
@@ -1036,16 +1100,37 @@ mod tests {
 
     #[test]
     fn a_reply_takes_no_more_memory_than_its_most() {
-        let web = size_of::<Source>() + "http://b".len();
-        let most = size_of::<Part>() + 1 + 1000 * web;
         let cited = part("cited", "x");
-        let lines = |sources: usize| [vec![&*cited], vec![WEB; sources]].concat();
-        assert!(read(&lines(1000), most).is_some());
-        assert!(read(&lines(1001), most).is_none());
+        let labels = order().question.labels();
+        // Many sources of one part, and many parts with one source each.
+        for lines in [
+            [vec![&*cited], vec![WEB; 10_000]].concat(),
+            [&*cited, WEB].repeat(10_000),
+            [&*cited, SUMMARY].repeat(10_000),
+        ] {
+            let text = lines.join("\n") + "\n";
+            let read = |most| Reply::read_within(text.as_bytes(), &labels, 10_000, most);
+            let (reply, held) = most_held(|| read(MOST_OF_REPLY));
+            assert!(reply.is_some());
+            assert!(read(held + held / 100).is_some());
+            assert!(read(held - held / 100).is_none(), "it holds {held}");
+        }
 
         // An answer of the most size, of nothing but the shortest sources.
         let shortest = r#"{"type":"web_search_result_location","url":"http://b"},"#;
-        assert!(MOST_SAID / shortest.len() * web < MOST_OF_REPLY);
+        let count = MOST_SAID / shortest.len();
+        let places = count.next_power_of_two() * size_of::<Source>();
+        assert!(places + count * "http://b".len() < MOST_OF_REPLY);
+    }
+
+    #[test]
+    fn a_write_up_of_many_empty_answers_takes_no_memory() {
+        let order = order();
+        let requests = Requests::new(&order);
+        let said = vec![b'\n'; MOST_SAID];
+        let (made, held) = most_held(|| requests.make(Step::WriteUp, said));
+        assert!(made.is_none());
+        assert!(held < 1 << 20, "it holds {held}");
     }
 
     #[test]
