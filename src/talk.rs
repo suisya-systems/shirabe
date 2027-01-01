@@ -348,6 +348,11 @@ impl Reply {
                     if address != web.address || shown_title(&web.title) != web.title {
                         return None;
                     }
+                    // Only the scheme and the host are left of one that was cut.
+                    let (_, site) = address.split_once("://")?;
+                    if web.cut && site.contains(['/', '?', '#', '\\', '@']) {
+                        return None;
+                    }
                     let size = web.address.len() + web.title.len();
                     (Source::Web { web }, size)
                 }
@@ -670,14 +675,18 @@ pub(crate) fn converse(
     let mut last: Option<Last> = None;
     loop {
         let text = (step == Step::WriteUp).then_some(WRITE_UP);
-        let mut messages = continued(&paused, last.as_ref(), text).ok_or(Why::NotToSend)?;
+        let mut messages = match continued(&paused, last.as_ref(), text) {
+            Some(messages) => messages,
+            // Asked for all the same, with nothing: if the time has wound down
+            // a write-up follows, which leaves out what cannot be sent back.
+            None if step == Step::GoOn => paused.clone(),
+            None => return Err(Why::NotToSend),
+        };
         if text.is_some() {
             messages.pop();
         }
         let said = match step {
             Step::First => String::new(),
-            // A turn cannot go on from nothing.
-            Step::GoOn if messages.len() == paused.len() => return Err(Why::NoAnswer),
             Step::GoOn => said(&messages[paused.len()..]),
             Step::WriteUp => said(&messages),
         };
@@ -1100,6 +1109,14 @@ mod tests {
             &[cited, r#"{"web":{"title":"","address":"javascript:x"}}"#],
             &[cited, r#"{"web":{"title":" x","address":"http://b"}}"#],
             &[cited, r#"{"web":{"title":"a\nb","address":"http://b"}}"#],
+            &[
+                cited,
+                r#"{"web":{"title":"","address":"http://b/x","cut":true}}"#,
+            ],
+            &[
+                cited,
+                r#"{"web":{"title":"","address":"http://a@b","cut":true}}"#,
+            ],
             &[explained, r#"{"met":"cost"}"#],
             &[explained, r#"{"met":"tokens"} x"#],
             &[explained, r#"{"other":1}"#],

@@ -275,7 +275,7 @@ What a web page or the model can choose the content of is taken apart in a proce
 
 What goes over the line: the helper asks for a request, for the next bytes of its answer, settles it by the usage that it read, and ends with a reply or a reason. The service decides what may follow what:
 
-- The first request brings nothing of the model. Going on brings the newest answer alone, which the service puts after those it kept. A write-up brings the whole turn, comes once and last, and offers no tool.
+- The first request brings nothing of the model. Going on brings the newest answer alone, which the service puts after those it kept. If that cannot be sent back it brings nothing: the question then fails, or once the time has wound down a write-up follows. A write-up brings the whole turn, comes once and last, and offers no tool.
 - An answer of the model must be a list of blocks of the allowed types, a call one of `web_search`, and neither field there twice. It goes into the request as it is; the service writes all else.
 - The service reckons the estimate. From one request to the next the size of the conversation never falls.
 - Nothing is settled before bytes were read, nor after an answer broke off. What is not settled counts with its reservation.

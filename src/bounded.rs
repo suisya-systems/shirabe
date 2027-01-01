@@ -731,6 +731,10 @@ impl<D: Desk> Attending<'_, D> {
             return self.unsent(step, &[Met::Time]);
         }
         bytes.remove(0);
+        if step == Step::GoOn && bytes.is_empty() {
+            // The helper has nothing that can be sent back.
+            return Err(self.failed(NOT_TO_SEND));
+        }
         let Some(request) = self.requests.make(step, bytes) else {
             return Err(self.against_rules());
         };
@@ -1093,6 +1097,8 @@ mod tests {
         answers: Vec<(u16, Box<dyn Read>)>,
         /// The reservation with this number is refused.
         refused: Option<usize>,
+        /// From the start on.
+        is_wound_down: bool,
         reserved: usize,
         settled: Vec<Amount>,
         bodies: Vec<Value>,
@@ -1129,7 +1135,10 @@ mod tests {
                 stream: theirs,
                 ends: None,
             };
-            let (order, _, _) = talk::made_up(ends);
+            let (mut order, _, _) = talk::made_up(ends);
+            if self.is_wound_down {
+                order.winds_down = Instant::now();
+            }
             thread::scope(|scope| {
                 scope.spawn(move || helper(theirs));
                 let end = attend(&mut ours, &order, self, false);
@@ -1218,6 +1227,54 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1]["role"], "assistant");
         assert_eq!(messages[1]["content"][0]["name"], "web_search");
+    }
+
+    /// A paused answer with a call that was cut off, or with nothing in it.
+    #[test]
+    fn what_cannot_go_on_is_written_up_once_the_time_winds_down() {
+        let cut_off = r#"data: {"type":"content_block_start","index":0,"content_block":
+data: {"type":"server_tool_use","id":"a","name":"web_search","input":{}}}
+
+data: {"type":"content_block_delta","index":0,"delta":
+data: {"type":"input_json_delta","partial_json":"{\"que"}}
+
+data: {"type":"content_block_stop","index":0}
+
+"#;
+        for blocks in [cut_off, ""] {
+            let paused = format!(
+                r#"data: {{"type":"message_start","message":{{"usage":{{"input_tokens":1,
+data: "cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}}}}
+
+{blocks}data: {{"type":"message_delta","delta":{{"stop_reason":"pause_turn"}},
+data: "usage":{{"output_tokens":1,"server_tool_use":{{"web_search_requests":0}}}}}}
+
+data: {{"type":"message_stop"}}
+
+"#
+            );
+            let (_, answers, _) = talk::made_up(Instant::now() + LATER);
+            for is_wound_down in [true, false] {
+                let bodies = [paused.clone(), answers[1].clone()];
+                let bodies = bodies.map(|it| (200, Box::new(io::Cursor::new(it)) as _));
+                let mut played = Played::with(bodies.into());
+                played.is_wound_down = is_wound_down;
+                let end = played.against(LATER, |mut line| {
+                    let job = next_job(&mut line).unwrap();
+                    // The service may have let go of it by its last word.
+                    let _ = converse(&mut line, &job);
+                });
+                let log = played.log.concat();
+                if is_wound_down {
+                    assert!(end.is_ok_and(|it| it.met.contains(&Met::Time)), "{log}");
+                    assert_eq!(played.bodies[1]["tool_choice"]["type"], "none");
+                } else {
+                    assert!(end == Err(Reason::Error));
+                    assert!(log.contains(NOT_TO_SEND), "{log}");
+                    assert_eq!(played.bodies.len(), 1);
+                }
+            }
+        }
     }
 
     #[test]
