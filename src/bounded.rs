@@ -1232,7 +1232,7 @@ impl<D: Desk> Attending<'_, D> {
         let estimate = request.estimate;
         let word = self.desk.reserve(estimate, until);
         // The word may have taken a while, and nothing is bought for a helper
-        // that is gone.
+        // that is known to be gone.
         if !matches!(word, Word::Over)
             && let Some(ending) = self.desk.ended()
         {
@@ -2488,27 +2488,42 @@ data: {{"type":"message_stop"}}
         Connecting,
     }
 
-    struct SilentWay(Silent, Stop);
+    /// The second is raised once the service waits for it.
+    struct SilentLine(Silent, Stop);
 
-    impl crate::connection::Line for Silent {
+    #[derive(Clone)]
+    struct SilentWay {
+        silent: Silent,
+        is_waited_for: Stop,
+        stop: Stop,
+    }
+
+    impl crate::connection::Line for SilentLine {
         fn open(&self, stop: &Stop) -> Box<dyn crate::connection::Connection> {
-            Box::new(SilentWay(*self, stop.clone()))
+            Box::new(SilentWay {
+                silent: self.0,
+                is_waited_for: self.1.clone(),
+                stop: stop.clone(),
+            })
         }
     }
 
     impl crate::connection::Connection for SilentWay {
         fn send(&self, _: &str, _: &crate::key::Key, _: Instant) -> Sent {
-            match self.0 {
+            match self.silent {
                 Silent::Request => {
-                    self.1.wait(LATER);
+                    self.is_waited_for.raise();
+                    self.stop.wait(LATER);
                     Sent::Broken
                 }
                 Silent::Body => Sent::Answered {
                     status: 200,
-                    body: Box::new(SilentWay(self.0, self.1.clone())),
+                    body: Box::new(self.clone()),
                 },
                 Silent::Connecting => {
-                    thread::sleep(Duration::from_secs(1));
+                    self.is_waited_for.raise();
+                    // Until the end of the helper is known.
+                    assert!(self.stop.wait(LATER));
                     Sent::Not
                 }
             }
@@ -2517,7 +2532,8 @@ data: {{"type":"message_stop"}}
 
     impl Read for SilentWay {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            self.1.wait(LATER);
+            self.is_waited_for.raise();
+            self.stop.wait(LATER);
             Err(ErrorKind::ConnectionReset.into())
         }
     }
@@ -2529,10 +2545,16 @@ data: {{"type":"message_stop"}}
             printf 'M\000\000\000\000\000\000\000\000' >&0";
         for silent in [Silent::Request, Silent::Body, Silent::Connecting] {
             let begin = Instant::now();
+            let is_waited_for = Stop::default();
             let (mut running, theirs) = {
                 let (ours, theirs) = UnixStream::pair().unwrap();
-                let mut command = shell(&format!("{ASKS}; sleep 0.3; exit 3"));
+                // It ends once the service waits for the provider: then the
+                // other end of its stdout is closed.
+                let (held, stdout) = UnixStream::pair().unwrap();
+                is_waited_for.on_raise(move || drop(held));
+                let mut command = shell(&format!("{ASKS}; read x <&1; exit 3"));
                 command.stdin(OwnedFd::from(theirs.try_clone().unwrap()));
+                command.stdout(OwnedFd::from(stdout));
                 let kept = Kept::start(move || command.spawn(), begin + LATER).unwrap();
                 let (mut running, _) = running(kept);
                 running.line.stream = ours;
@@ -2555,7 +2577,8 @@ data: {{"type":"message_stop"}}
                 settled
             });
             let helper = Helper::shipped();
-            let provider = crate::conversation::Provider::stand_in("no-key", silent, helper);
+            let line = SilentLine(silent, is_waited_for);
+            let provider = crate::conversation::Provider::stand_in("no-key", line, helper);
             let (stop, its_stop) = (Stop::default(), Stop::default());
             let way = provider.way("the talk", Path::new("/"), &purse, &its_stop, order.ends);
             let way = way.ok().unwrap();
