@@ -1187,6 +1187,10 @@ impl<D: Desk> Attending<'_, D> {
                 let labels = self.order.question.labels();
                 match Reply::read(&bytes, &labels, self.order.characters) {
                     Some(mut reply) => {
+                        // A large one takes a while to read.
+                        if let Some(ending @ Ending::Memory(_)) = self.desk.ended() {
+                            return Err(self.gone(Some(ending)));
+                        }
                         reply.met.append(&mut self.met);
                         Ok(Next::Done(reply))
                     }
@@ -2641,7 +2645,7 @@ data: {{"type":"message_stop"}}
         let status = ExitStatus::from_raw(0);
         let itself = Ending::Itself { status, most: MOST };
         // The end is asked for at the request, once its money is reserved, at
-        // the bytes and at the reply.
+        // the bytes, at the reply and once that is read.
         for (ending, asked_before, refused, requests, settled, is_taken) in [
             (TOO_MUCH, 0, None, 0, 0, false),
             (TOO_MUCH, 1, None, 0, 1, false),
@@ -2651,7 +2655,8 @@ data: {{"type":"message_stop"}}
             (TOO_MUCH, 2, None, 1, 0, false),
             (TOO_MUCH, 3, None, 1, 1, false),
             (UNSEEN, 3, None, 1, 1, false),
-            (TOO_MUCH, 4, None, 1, 1, true),
+            (TOO_MUCH, 4, None, 1, 1, false),
+            (TOO_MUCH, 5, None, 1, 1, true),
             (itself, 3, None, 1, 1, true),
         ] {
             let ends = Instant::now() + LATER;
