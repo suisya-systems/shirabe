@@ -149,7 +149,7 @@ The prices are those of Claude Sonnet 5.6 on 2027-01-01.
 
 ### What holds the talk
 
-What the provider answers to a talk question is read by a small helper process, a new one for each question. It cannot open, change or delete your files, look into your other programs, start a second program or reach any address. All it has is one line to the service, and it never gets the key. At its start the service lets the helper try the forbidden things on itself. If one works, or the limits cannot be set, the talk stays off; look-ups go on. One thing is not tried on macOS, the search for a host's name: macOS ends a program that tries it inside the limits. The ways to an address are tried there: the system's name service, a connection and a single message.
+What the provider answers to a talk question is read by a small helper process, a new one for each question. It cannot open, change or delete your files, look into your other programs, start a second program or reach any address. All it has is one line to the service, and it never gets the key. Its memory has a limit of 2 GiB: on Linux it is refused more, on macOS it is stopped once it is seen to hold more. The question then ends as `failed`, `error`. At its start the service lets the helper try the forbidden things on itself. If one works, or the limits cannot be set, the talk stays off; look-ups go on. One thing is not tried on macOS, the search for a host's name: macOS ends a program that tries it inside the limits. The ways to an address are tried there: the system's name service, a connection and a single message.
 
 What this does not hold:
 
@@ -157,7 +157,7 @@ What this does not hold:
 - The answer can be wrong, or can try to talk you into something. The limits hold the program, not the words. A helper that was taken over could write a false answer and name a real source for it.
 - Look-ups have no such helper. The service reads their answers with all of your rights.
 - The helper reads what an answer cost. One that was taken over could report too little, and so send more requests within the question's time than your amounts allow. The outer bound is the workspace's spend limit.
-- shirabe sets no limit to the helper's memory yet (issue #19). One that was taken over could use up that of the machine for as long as it runs, and so disturb the service and your other programs.
+- macOS has no limit to memory that fits, so there the service looks at the helper 50 times a second. Between two looks it can hold more than 2 GiB. A helper in which somebody else's code runs could hide memory from this, and so use up that of the machine until its question ends, or for longer if the service was killed by force (`kill -9`).
 - On macOS the helper can still learn a few facts about the machine: the names in the root folder, the disks, who is logged in, the machine's own number and serial number, and the settings it starts with.
 - A fault in the limits of Linux or macOS themselves. Apple calls `sandbox-exec`, which sets them on macOS, deprecated: a later macOS may drop it. Then the talk goes off and says so.
 

@@ -9,6 +9,8 @@ const MOST: usize = 3000;
 const MOST_FOR_SOURCES: usize = 1500;
 const MOST_FOR_TITLE: usize = 100;
 const MOST_FOR_ADDRESS: usize = 500;
+/// Of the host, and its port, that is left of an address that was cut.
+pub const MOST_FOR_SITE: usize = MOST_FOR_ADDRESS / 2;
 
 const HEADING: &str = "Sources:";
 const NO_SOURCE: &str = "No source is cited here.";
@@ -257,7 +259,7 @@ fn shown(address: &str) -> Option<String> {
     }
     let site = rest.split(['/', '?', '#', '\\']).next()?;
     let site = site.rsplit('@').next()?;
-    if site.is_empty() || length(site) > MOST_FOR_ADDRESS / 2 {
+    if site.is_empty() || length(site) > MOST_FOR_SITE {
         return None;
     }
     Some(format!("{scheme}://{site} (full address too long)"))

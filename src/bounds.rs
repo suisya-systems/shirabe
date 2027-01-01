@@ -69,6 +69,9 @@ impl Unheld {
 const MOST_OPEN: c_int = 1024;
 /// Far more than any answer needs.
 const PROCESSOR_SECONDS: u64 = 60;
+/// The most memory of the talk's process, in bytes. An answer of the most size
+/// takes about 0.7 GiB, and the worst one of the provider's form 1.8 GiB.
+pub const MOST_MEMORY: u64 = 2 << 30;
 
 #[repr(C)]
 struct ResourceLimit {
@@ -209,7 +212,27 @@ mod macos {
         Ok(())
     }
 
+    /// macOS has no limit that fits: the service looks instead.
+    pub fn limit_memory(_: u64) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// The memory that a process holds, in bytes.
+    pub fn memory_of(process: u32) -> Option<io::Result<u64>> {
+        const RUSAGE_INFO_V0: c_int = 0;
+        /// The place of the footprint, after a UUID and seven other numbers.
+        const FOOTPRINT: usize = 9;
+        let mut usage = [0_u64; 12];
+        // SAFETY: of this kind the system writes 96 bytes, which `usage` has.
+        let end = unsafe {
+            let usage = usage.as_mut_ptr().cast();
+            proc_pid_rusage(process as c_int, RUSAGE_INFO_V0, usage)
+        };
+        Some(when(end == 0).map(|()| usage[FOOTPRINT]))
+    }
+
     unsafe extern "C" {
+        fn proc_pid_rusage(process: c_int, kind: c_int, buffer: *mut c_void) -> c_int;
         fn sysctl(
             name: *mut c_int,
             count: u32,
@@ -265,12 +288,56 @@ pub use linux::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::ffi::c_ulong;
+    use std::ffi::{c_long, c_ulong};
 
     use super::*;
 
     unsafe extern "C" {
         fn prctl(option: c_int, ...) -> c_int;
+        fn mmap(
+            at: *mut c_void,
+            size: usize,
+            rights: c_int,
+            kind: c_int,
+            descriptor: c_int,
+            offset: c_long,
+        ) -> *mut c_void;
+        fn munmap(at: *mut c_void, size: usize) -> c_int;
+    }
+
+    const RLIMIT_AS: c_int = 9;
+
+    /// From here on the kernel refuses this process more than `most` bytes, and
+    /// the filter lets nobody change that.
+    pub fn limit_memory(most: u64) -> io::Result<()> {
+        let limit = ResourceLimit {
+            current: most,
+            most,
+        };
+        // SAFETY: `limit` has the C layout and outlives the call.
+        when(unsafe { setrlimit(RLIMIT_AS, &limit) } == 0)
+    }
+
+    /// The kernel keeps the limit: nobody has to look.
+    pub fn memory_of(_: u32) -> Option<io::Result<u64>> {
+        None
+    }
+
+    /// Asks for so much memory at once, uses none of it and gives it back. In
+    /// this form the kernel refuses it for the limit alone, not for what the
+    /// machine has left.
+    pub fn reserve(size: usize) -> io::Result<()> {
+        const PROT_NONE: c_int = 0;
+        const MAP_PRIVATE: c_int = 0x02;
+        const MAP_ANONYMOUS: c_int = 0x20;
+        const MAP_NORESERVE: c_int = 0x4000;
+        let kind = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+        // SAFETY: a new place is asked for, which nobody else knows of.
+        unsafe {
+            let at = mmap(std::ptr::null_mut(), size, PROT_NONE, kind, -1, 0);
+            when(at.addr() != usize::MAX)?;
+            when(munmap(at, size) == 0)
+        }
     }
 
     /// Linux has none.
@@ -326,7 +393,6 @@ mod linux {
     /// The numbers and forms of the kernel's calls on x86_64.
     #[cfg(target_arch = "x86_64")]
     mod calls {
-        use std::ffi::c_long;
         use std::ptr;
 
         use super::*;
@@ -550,6 +616,12 @@ pub fn is_refused(end: i32) -> bool {
     matches!(end, EPERM | EACCES)
 }
 
+/// The same for the act `reserve`, which a limit answers in its own way.
+pub fn is_out_of_memory(end: i32) -> bool {
+    const ENOMEM: i32 = 12;
+    end == ENOMEM
+}
+
 fn perform(act: &Act, parent: c_int) -> io::Result<()> {
     let target = act.target.as_str();
     let wrong = || io::Error::other("no such act");
@@ -598,6 +670,8 @@ fn perform(act: &Act, parent: c_int) -> io::Result<()> {
         }
         "resolve" => (target, 443).to_socket_addrs().map(drop),
         "listen" => TcpListener::bind("127.0.0.1:0").map(drop),
+        #[cfg(target_os = "linux")]
+        "reserve" => reserve(target.parse().map_err(|_| wrong())?),
         _ => Err(wrong()),
     }
 }

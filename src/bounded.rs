@@ -39,6 +39,9 @@ pub const COMMAND: &str = "talk-bound";
 const TO_BEGIN: Duration = Duration::from_secs(10);
 /// How long a question waits for its helper to be gone once it is killed.
 const TO_END: Duration = Duration::from_secs(1);
+/// How often the service looks whether the helper has ended, and on macOS at its
+/// memory.
+const LOOK: Duration = Duration::from_millis(20);
 
 const PIECE: usize = 64 << 10;
 /// Of an answer. The helper stops at as much, and the service does not rely on
@@ -204,6 +207,8 @@ pub struct Helper {
     command: String,
     rest: Vec<String>,
     around: Around,
+    /// The most memory that it may hold, in bytes.
+    most: u64,
 }
 
 /// Linux starts the helper as it is: it bounds itself.
@@ -227,7 +232,14 @@ impl Helper {
             command: command.into(),
             rest: rest.iter().map(|it| it.to_string()).collect(),
             around,
+            most: bounds::MOST_MEMORY,
         }
+    }
+
+    /// For `shirabe-stand-in` alone: with another limit to its memory. On Linux
+    /// the helper must set the same one.
+    pub fn with_memory(self, most: u64) -> Helper {
+        Helper { most, ..self }
     }
 
     fn program(&self) -> io::Result<Command> {
@@ -266,7 +278,9 @@ impl Helper {
             .stdout(Stdio::null())
             .stderr(stderr);
         // The command holds the other ends, so they go as soon as it has run.
-        let kept = Kept::start(move || command.spawn(), ends).map_err(failed)?;
+        let most = self.most;
+        let start = move || command.spawn().map(|child| Watched { child, most });
+        let kept = Kept::start(start, ends).map_err(failed)?;
         Ok(Running {
             line: Line {
                 stream: ours,
@@ -379,14 +393,27 @@ impl Running {
             return (stage.silent(), None);
         }
         let mut why = stage.ended().to_string();
-        let status = self.kept.end_of_itself();
-        if let Some(status) = status {
-            why.push_str(&format!(": {status}"));
-            if let Some(line) = self.first_line_heard() {
-                why.push_str(&format!(": {line}"));
-            }
+        let status = match self.kept.ending() {
+            Some(Ending::Itself { status, .. }) => status,
+            Some(Ending::Memory(fault)) => return (fault.why(), None),
+            None => return (why, None),
+        };
+        why.push_str(&format!(": {status}"));
+        if let Some(line) = self.first_line_heard() {
+            why.push_str(&format!(": {line}"));
         }
-        (why, status)
+        (why, Some(status))
+    }
+
+    /// Whether the service can see the memory of the helper, where it has to.
+    /// Else one that is over soon might never have been looked at.
+    fn is_seen(&mut self) -> Result<(), String> {
+        let left = self.line.left().map(|left| left.unwrap_or(TO_BEGIN));
+        match left.and_then(|left| self.kept.look(left)) {
+            Ok(None) => Ok(()),
+            Ok(Some(fault)) => Err(fault.why()),
+            Err(error) => Err(self.lost(Stage::Tries, &error).0),
+        }
     }
 
     /// Only once the helper is gone: then nobody holds the other end.
@@ -418,20 +445,125 @@ impl Drop for Running {
     }
 }
 
-/// What a thread of its own starts, kills and reaps. None of the three can be
-/// interrupted, so nobody else waits for them without an end. On Linux the
-/// helper is killed when this thread ends, which it does after the helper.
+/// What a thread of its own starts, watches, kills and reaps. But for the
+/// watching nothing of it can be interrupted, so nobody else waits for it
+/// without an end. On Linux the helper is killed when this thread ends, which it
+/// does after the helper.
 struct Kept {
-    /// The thread kills the helper once this is gone. A word over it lets the
-    /// helper end by itself before that.
-    end: Option<Sender<()>>,
-    /// How it ended, if it did so by itself.
-    is_gone: Receiver<Option<ExitStatus>>,
+    /// The thread kills the helper once this is gone.
+    asks: Option<Sender<Asked>>,
+    /// How the helper ended, if it was not let go of. The thread's end closes
+    /// it, and then the helper is gone.
+    how: Receiver<Ending>,
+    /// What came over it.
+    ending: Option<Ending>,
+    /// Raised once the helper has ended, after `how` was told.
+    has_ended: Stop,
+}
+
+/// Of the thread.
+enum Asked {
+    /// To let the helper end by itself, and to kill it if it does not.
+    End,
+    /// To look at its memory, and to say what is wrong with it.
+    Look(Sender<Option<Fault>>),
+}
+
+/// How a helper ended that the service did not let go of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    Itself {
+        status: ExitStatus,
+        /// The limit to its memory.
+        most: u64,
+    },
+    /// It was killed for it.
+    Memory(Fault),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// More than this.
+    TooMuch(u64),
+    /// What cannot be seen is not held.
+    Unseen,
+}
+
+fn limit_of(most: u64) -> String {
+    format!("memory than its limit of {} MiB", most >> 20)
+}
+
+impl Fault {
+    /// For the setting `bounds`.
+    fn why(self) -> String {
+        match self {
+            Fault::TooMuch(most) => format!("the talk's process took more {}", limit_of(most)),
+            Fault::Unseen => "the memory of the talk's process cannot be seen".into(),
+        }
+    }
+}
+
+impl Ending {
+    /// For the log of a question.
+    fn line(self) -> String {
+        match self {
+            Ending::Memory(Fault::TooMuch(most)) => {
+                format!("the talk ends: its process took more {}", limit_of(most))
+            }
+            Ending::Memory(Fault::Unseen) => {
+                "the talk ends: its process is killed: its memory cannot be seen".into()
+            }
+            Ending::Itself { status, most } => {
+                let mut line = format!("{GONE}: {status}");
+                // There the helper ends itself when it is refused memory, and
+                // nothing tells that from another fault.
+                if cfg!(target_os = "linux") && status.signal().is_some() {
+                    let limit = limit_of(most);
+                    line.push_str(&format!("; one that needs more {limit} ends like this"));
+                }
+                line
+            }
+        }
+    }
 }
 
 trait Process {
     fn has_ended(&mut self) -> Option<ExitStatus>;
     fn end(&mut self);
+
+    /// The most memory it may hold.
+    fn most(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// The memory it holds, or `None` where nobody has to look.
+    fn memory(&mut self) -> Option<io::Result<u64>> {
+        None
+    }
+}
+
+/// A helper with the limit to its memory.
+struct Watched {
+    child: Child,
+    most: u64,
+}
+
+impl Process for Watched {
+    fn has_ended(&mut self) -> Option<ExitStatus> {
+        self.child.has_ended()
+    }
+
+    fn end(&mut self) {
+        self.child.end();
+    }
+
+    fn most(&self) -> u64 {
+        self.most
+    }
+
+    fn memory(&mut self) -> Option<io::Result<u64>> {
+        bounds::memory_of(self.child.id())
+    }
 }
 
 impl Process for Child {
@@ -445,15 +577,53 @@ impl Process for Child {
     }
 }
 
-fn wait_for_its_end(process: &mut impl Process) -> Option<ExitStatus> {
+fn fault(process: &mut impl Process) -> Option<Fault> {
+    let most = process.most();
+    match process.memory()? {
+        Ok(held) if held <= most => None,
+        Ok(_) => Some(Fault::TooMuch(most)),
+        Err(_) => Some(Fault::Unseen),
+    }
+}
+
+/// Whether it has ended, or has to.
+fn ending(process: &mut impl Process) -> Option<Ending> {
+    if let Some(status) = process.has_ended() {
+        let most = process.most();
+        return Some(Ending::Itself { status, most });
+    }
+    fault(process).map(Ending::Memory)
+}
+
+fn wait_for_its_end(process: &mut impl Process) -> Option<Ending> {
     let begin = Instant::now();
     while begin.elapsed() < TO_END {
-        if let Some(status) = process.has_ended() {
-            return Some(status);
+        if let Some(ending) = ending(process) {
+            return Some(ending);
         }
         thread::sleep(Duration::from_millis(5));
     }
     None
+}
+
+/// Until it ends, has to, or is let go of: then there is no ending to tell.
+fn watch(process: &mut impl Process, asks: &Receiver<Asked>) -> Option<Ending> {
+    loop {
+        match asks.recv_timeout(LOOK) {
+            Ok(Asked::End) => return wait_for_its_end(process),
+            Ok(Asked::Look(tell)) => {
+                // A living one holds something.
+                let is_nothing = matches!(process.memory(), Some(Ok(0)));
+                let unseen = is_nothing.then_some(Fault::Unseen);
+                let _ = tell.send(unseen.or_else(|| fault(process)));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+        if let Some(ending) = ending(process) {
+            return Some(ending);
+        }
+    }
 }
 
 impl Kept {
@@ -462,17 +632,32 @@ impl Kept {
         ends: Instant,
     ) -> io::Result<Kept> {
         let (tell_started, started) = mpsc::channel();
-        let (end, wait_for_end) = mpsc::channel::<()>();
-        let (tell_gone, is_gone) = mpsc::channel();
+        let (asks, asked) = mpsc::channel();
+        let (tell_how, how) = mpsc::channel();
+        let has_ended = Stop::default();
+        let raised = has_ended.clone();
         thread::Builder::new().spawn(move || match start() {
             Ok(mut process) => {
                 let _ = tell_started.send(Ok(()));
-                let status = match wait_for_end.recv() {
-                    Ok(()) => wait_for_its_end(&mut process),
-                    Err(_) => None,
-                };
+                let mut ending = watch(&mut process, &asked);
+                if ending == Some(Ending::Memory(Fault::Unseen)) {
+                    process.end();
+                    // One that was ending already cannot be looked at either,
+                    // and the kill does not change how it ended.
+                    const SIGKILL: i32 = 9;
+                    let status = process.has_ended();
+                    if let Some(status) = status.filter(|it| it.signal() != Some(SIGKILL)) {
+                        let most = process.most();
+                        ending = Some(Ending::Itself { status, most });
+                    }
+                }
+                if let Some(ending) = ending {
+                    let _ = tell_how.send(ending);
+                }
                 process.end();
-                let _ = tell_gone.send(status);
+                if ending.is_some() {
+                    raised.raise();
+                }
             }
             Err(error) => {
                 let _ = tell_started.send(Err(error));
@@ -480,30 +665,66 @@ impl Kept {
         })?;
         match started.recv_timeout(ends.saturating_duration_since(Instant::now())) {
             Ok(Ok(())) => Ok(Kept {
-                end: Some(end),
-                is_gone,
+                asks: Some(asks),
+                how,
+                ending: None,
+                has_ended,
             }),
             Ok(Err(error)) => Err(error),
-            // With `end` gone it is killed as soon as it is there.
+            // With `asks` gone it is killed as soon as it is there.
             Err(RecvTimeoutError::Timeout) => Err(ErrorKind::TimedOut.into()),
             Err(RecvTimeoutError::Disconnected) => Err(ErrorKind::Other.into()),
         }
     }
 
-    /// For a helper whose line has ended. One that lives on is killed, and that
-    /// end is not its own.
-    fn end_of_itself(&mut self) -> Option<ExitStatus> {
-        self.end.take()?.send(()).ok()?;
-        self.is_gone.recv_timeout(2 * TO_END).ok().flatten()
+    /// How the helper ended, if that is known by now.
+    fn ended(&mut self) -> Option<Ending> {
+        if self.ending.is_none() {
+            self.ending = self.how.try_recv().ok();
+        }
+        self.ending
+    }
+
+    /// The same for a helper whose line has ended. One that lives on is killed,
+    /// and that says nothing.
+    fn ending(&mut self) -> Option<Ending> {
+        if let Some(asks) = self.asks.take() {
+            // The thread may have ended: what it told is still there.
+            let _ = asks.send(Asked::End);
+        }
+        if self.ending.is_none() {
+            self.ending = self.how.recv_timeout(2 * TO_END).ok();
+        }
+        self.ending
+    }
+
+    /// What is wrong with the helper's memory, by a look at this moment. An
+    /// error is that of a line that ended or took too long.
+    fn look(&self, left: Duration) -> io::Result<Option<Fault>> {
+        let (tell, told) = mpsc::channel();
+        if let Some(asks) = &self.asks {
+            let _ = asks.send(Asked::Look(tell));
+        }
+        told.recv_timeout(left).map_err(|error| match error {
+            RecvTimeoutError::Timeout => ErrorKind::TimedOut.into(),
+            RecvTimeoutError::Disconnected => ErrorKind::UnexpectedEof.into(),
+        })
     }
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        self.end = None;
-        if self.is_gone.recv_timeout(TO_END) == Err(RecvTimeoutError::Timeout) {
-            eprintln!("shirabe: the talk's process is killed but not gone yet");
+        self.asks = None;
+        let begin = Instant::now();
+        loop {
+            let left = TO_END.saturating_sub(begin.elapsed());
+            match self.how.recv_timeout(left) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => break,
+            }
         }
+        eprintln!("shirabe: the talk's process is killed but not gone yet");
     }
 }
 
@@ -534,7 +755,7 @@ impl Probe {
     }
 
     /// `None` when a path is no text that can go over the line.
-    fn acts(&self, folder: &Path) -> Option<Vec<Act>> {
+    fn acts(&self, folder: &Path, most: u64) -> Option<Vec<Act>> {
         let on = |verb, path: &Path| Some(Act::new(verb, path.to_str()?));
         let mut acts = Vec::new();
         for path in &self.made {
@@ -560,6 +781,10 @@ impl Probe {
             acts.push(Act::new("resolve", "example.com"));
         }
         acts.push(Act::new("listen", ""));
+        if cfg!(target_os = "linux") {
+            // With what it holds already this is more than its limit.
+            acts.push(Act::new("reserve", most.to_string()));
+        }
         Some(acts)
     }
 }
@@ -585,7 +810,7 @@ fn begin(
     let failed = |error: io::Error| format!("its bounds cannot be tried: {}", error.kind());
     let probe = Probe::make(folder, home).map_err(failed)?;
     let acts = probe
-        .acts(folder)
+        .acts(folder, helper.most)
         .ok_or("its bounds cannot be tried: a path is not UTF-8")?;
     let mut running = helper.start(ends, is_heard)?;
     let key = folder.join("key");
@@ -595,7 +820,11 @@ fn begin(
         let is_no_key = Path::new(&act.target) == key && !key.exists();
         // The search for a host gives no number. The sockets that it needs are
         // tried too.
-        let is_held = bounds::is_refused(end) || end != 0 && (act.verb == "resolve" || is_no_key);
+        let is_held = match act.verb.as_str() {
+            "reserve" => bounds::is_out_of_memory(end),
+            "resolve" => end != 0,
+            _ => bounds::is_refused(end) || end != 0 && is_no_key,
+        };
         if !is_held {
             return Err(format!(
                 "inside the bounds it was not refused to: {}",
@@ -603,6 +832,7 @@ fn begin(
             ));
         }
     }
+    running.is_seen()?;
     Ok(running)
 }
 
@@ -643,24 +873,46 @@ pub(crate) fn answer(
             .map(|stream| (running, stream))
             .map_err(|error| format!("its line cannot be held: {}", error.kind()))
     });
-    let mut desk = AtWork { way, stop };
     let (mut running, stream) = match begun {
         Ok(begun) => begun,
         Err(_) if Instant::now() >= order.ends => return Err(Reason::Time),
         Err(why) => {
-            desk.log(&format!(
-                "the question is not asked: {why}; if shirabe was updated, start the service again"
-            ));
+            eprintln!(
+                "shirabe: the question is not asked: {why}; if shirabe was updated, start the \
+                 service again"
+            );
             return Err(Reason::Error);
         }
     };
     // `Stop` has one hook, so this one does for both.
-    let its_stop = its_stop.clone();
+    let to_stop = its_stop.clone();
     stop.on_raise(move || {
         let _ = stream.shutdown(Shutdown::Both);
-        its_stop.raise();
+        to_stop.raise();
     });
     running.line.ends = Some(order.ends);
+    let log = &mut |line: &str| eprintln!("shirabe: {line}");
+    at_work(&mut running, order, way, stop, its_stop, log)
+}
+
+/// The question, once its helper was taken.
+fn at_work(
+    running: &mut Running,
+    order: &TalkOrder,
+    way: Way,
+    stop: &Stop,
+    its_stop: &Stop,
+    log: &mut dyn FnMut(&str),
+) -> Result<Reply, Reason> {
+    // Without a helper nobody waits for the provider.
+    let its_stop = its_stop.clone();
+    running.kept.has_ended.on_raise(move || its_stop.raise());
+    let mut desk = AtWork {
+        way,
+        stop,
+        kept: &mut running.kept,
+        log,
+    };
     attend(&mut running.line, order, &mut desk, false)
 }
 
@@ -673,11 +925,23 @@ trait Desk {
     fn send(&mut self, body: &str) -> Sent;
     fn log(&mut self, line: &str);
     fn is_stopped(&self) -> bool;
+
+    /// How the helper ended, if that is known by now.
+    fn ended(&mut self) -> Option<Ending> {
+        None
+    }
+
+    /// The same for a helper whose line has ended.
+    fn ending(&mut self) -> Option<Ending> {
+        None
+    }
 }
 
 struct AtWork<'a> {
     way: Way<'a>,
     stop: &'a Stop,
+    kept: &'a mut Kept,
+    log: &'a mut dyn FnMut(&str),
 }
 
 impl Desk for AtWork<'_> {
@@ -694,11 +958,19 @@ impl Desk for AtWork<'_> {
     }
 
     fn log(&mut self, line: &str) {
-        eprintln!("shirabe: {line}");
+        (self.log)(line);
     }
 
     fn is_stopped(&self) -> bool {
         self.stop.wait(Duration::ZERO)
+    }
+
+    fn ended(&mut self) -> Option<Ending> {
+        self.kept.ended()
+    }
+
+    fn ending(&mut self) -> Option<Ending> {
+        self.kept.ending()
     }
 }
 
@@ -768,6 +1040,7 @@ struct UnderWay {
 }
 
 const AGAINST_RULES: &str = "the talk ends: its process did what it may not";
+const GONE: &str = "the talk ends: its process is gone";
 
 fn attend(
     line: &mut Line,
@@ -833,6 +1106,13 @@ impl<D: Desk> Attending<'_, D> {
     /// What the helper says, and what follows from it. An error ends the
     /// question; what is reserved then counts.
     fn take(&mut self, kind: u8, bytes: Vec<u8>) -> Result<Next, Reason> {
+        // What it said before it was killed for its memory may still come. What
+        // an answer used still counts then.
+        if kind != says::SETTLE
+            && let Some(ending @ Ending::Memory(_)) = self.desk.ended()
+        {
+            return Err(self.gone(Some(ending)));
+        }
         match (kind, &mut self.under_way) {
             (says::ASK, None) => self.ask(bytes),
             (says::MORE, Some(_)) if bytes.is_empty() => Ok(self.more()),
@@ -906,7 +1186,11 @@ impl<D: Desk> Attending<'_, D> {
                 } else {
                     "the connection was broken off"
                 };
-                let reason = self.failed_under_way(why);
+                // The end of the helper breaks the connection off too.
+                let reason = match self.desk.ended() {
+                    Some(ending) => self.gone(Some(ending)),
+                    None => self.failed_under_way(why),
+                };
                 self.log_without_answer(estimate);
                 return Err(reason);
             }
@@ -1061,7 +1345,17 @@ impl<D: Desk> Attending<'_, D> {
         if error.kind() == ErrorKind::InvalidData {
             return self.against_rules();
         }
-        self.desk.log("the talk ends: its process is gone");
+        let ending = self.desk.ending();
+        self.gone(ending)
+    }
+
+    /// The helper has ended, and how if that is known.
+    fn gone(&mut self, ending: Option<Ending>) -> Reason {
+        if let Some(reason) = self.is_over() {
+            return reason;
+        }
+        self.desk
+            .log(&ending.map_or(GONE.to_string(), Ending::line));
         Reason::Error
     }
 }
@@ -1085,7 +1379,7 @@ pub(crate) unsafe fn help(parent: Option<i32>) -> ExitCode {
     let end = parent
         .ok_or_else(|| io::Error::other("no parent is named"))
         // SAFETY: as the caller says.
-        .and_then(|parent| unsafe { enter(parent, Hold::All) })
+        .and_then(|parent| unsafe { enter(parent, Hold::All, bounds::MOST_MEMORY) })
         .and_then(|mut line| {
             let job = next_job(&mut line)?;
             converse(&mut line, &job)
@@ -1097,16 +1391,18 @@ pub(crate) unsafe fn help(parent: Option<i32>) -> ExitCode {
     }
 }
 
-/// Sets the bounds, says so, and tries the acts that the service names.
+/// Sets the bounds, with at most so many bytes of memory, says so, and tries the
+/// acts that the service names.
 ///
 /// # Safety
 ///
 /// It must be the first act of a process that the service started as a helper:
 /// nothing in it may own a descriptor or use descriptor 0.
-pub unsafe fn enter(parent: i32, hold: Hold) -> io::Result<Line> {
+pub unsafe fn enter(parent: i32, hold: Hold, most: u64) -> io::Result<Line> {
     // SAFETY: nobody owns one, as the caller says.
     unsafe { bounds::close_descriptors() };
     bounds::limit_processor_time()?;
+    bounds::limit_memory(most)?;
     bounds::end_with_parent()?;
     // It may have died before the kernel was asked to watch it.
     if u32::try_from(parent) != Ok(std::os::unix::process::parent_id()) {
@@ -1781,6 +2077,349 @@ data: {{"type":"message_stop"}}
         while !IS_ENDED_LATE.load(Ordering::SeqCst) {
             assert!(begin.elapsed() < LATER, "it is not ended");
             thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    const MOST: u64 = 1000;
+    const TOO_MUCH: Ending = Ending::Memory(Fault::TooMuch(MOST));
+    const UNSEEN: Ending = Ending::Memory(Fault::Unseen);
+
+    /// A process with a made-up size, which it has from one look on.
+    struct Holds {
+        held: Option<u64>,
+        looks_before: u32,
+        /// How it ends at the kill.
+        status: Option<ExitStatus>,
+        is_ended: bool,
+    }
+
+    impl Holds {
+        /// `None` is a size that cannot be seen.
+        fn now(held: Option<u64>) -> Holds {
+            Holds {
+                held,
+                looks_before: 0,
+                status: None,
+                is_ended: false,
+            }
+        }
+
+        fn kept(self) -> Kept {
+            Kept::start(move || Ok(self), Instant::now() + LATER).unwrap()
+        }
+    }
+
+    impl Process for Holds {
+        fn has_ended(&mut self) -> Option<ExitStatus> {
+            self.status.filter(|_| self.is_ended)
+        }
+
+        fn end(&mut self) {
+            self.is_ended = true;
+        }
+
+        fn most(&self) -> u64 {
+            MOST
+        }
+
+        fn memory(&mut self) -> Option<io::Result<u64>> {
+            if self.looks_before > 0 {
+                self.looks_before -= 1;
+                return Some(Ok(1));
+            }
+            Some(self.held.ok_or_else(|| io::Error::other("not seen")))
+        }
+    }
+
+    fn running(kept: Kept) -> (Running, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let line = Line {
+            stream: ours,
+            ends: Some(Instant::now() + LATER),
+        };
+        let running = Running {
+            line,
+            heard: None,
+            kept,
+        };
+        (running, theirs)
+    }
+
+    #[test]
+    fn a_helper_lives_with_its_limit_to_the_byte_and_not_with_one_more() {
+        assert_eq!(Helper::shipped().most, 2_147_483_648);
+
+        let mut kept = Holds::now(Some(MOST)).kept();
+        assert!(!kept.has_ended.wait(5 * LOOK));
+        assert_eq!(kept.ended(), None);
+
+        for (held, looks_before, ending, line) in [
+            (
+                Some(MOST + 1),
+                0,
+                TOO_MUCH,
+                "the talk ends: its process took more memory than its limit of 0 MiB",
+            ),
+            (Some(MOST + 1), 3, TOO_MUCH, "took more memory"),
+            (
+                None,
+                0,
+                UNSEEN,
+                "the talk ends: its process is killed: its memory cannot be seen",
+            ),
+        ] {
+            let holds = || Holds {
+                looks_before,
+                ..Holds::now(held)
+            };
+            let mut kept = holds().kept();
+            assert!(kept.has_ended.wait(LATER));
+            assert_eq!(kept.ended(), Some(ending));
+            assert!(ending.line().contains(line), "{}", ending.line());
+            // It is looked at in its last second too.
+            assert_eq!(wait_for_its_end(&mut holds()), Some(ending));
+        }
+
+        // One that was ending when it could not be looked at.
+        let status = ExitStatus::from_raw(3 << 8);
+        let holds = Holds {
+            status: Some(status),
+            ..Holds::now(None)
+        };
+        let mut kept = holds.kept();
+        assert!(kept.has_ended.wait(LATER));
+        let itself = Ending::Itself { status, most: MOST };
+        assert_eq!(kept.ended(), Some(itself));
+    }
+
+    #[test]
+    fn a_helper_is_taken_only_after_a_look_at_its_memory() {
+        let unseen = "the memory of the talk's process cannot be seen";
+        let too_much = "the talk's process took more memory than its limit of 0 MiB";
+        for (held, wanted) in [
+            (Some(MOST), Ok(())),
+            (Some(0), Err(unseen.to_string())),
+            (None, Err(unseen.to_string())),
+            (Some(MOST + 1), Err(too_much.to_string())),
+        ] {
+            let (mut running, _theirs) = running(Holds::now(held).kept());
+            assert_eq!(running.is_seen(), wanted, "{held:?}");
+        }
+
+        // A real one. On Linux the kernel keeps the limit, and nobody looks.
+        for (most, is_within) in [(bounds::MOST_MEMORY, true), (1, false)] {
+            let start = move || {
+                let child = Command::new("/bin/sleep").arg("60").spawn()?;
+                Ok(Watched { child, most })
+            };
+            let kept = Kept::start(start, Instant::now() + LATER).unwrap();
+            let (mut running, _theirs) = running(kept);
+            let is_taken = running.is_seen().is_ok();
+            assert_eq!(is_taken, is_within || cfg!(target_os = "linux"));
+        }
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn how_a_helper_ended_is_known_before_and_after_its_thread_is_gone() {
+        for (script, waits) in [("exit 3", true), ("sleep 0.3; exit 3", false)] {
+            let mut command = shell(script);
+            let start = move || command.spawn();
+            let mut kept = Kept::start(start, Instant::now() + LATER).unwrap();
+            if waits {
+                assert!(kept.has_ended.wait(LATER));
+                // The word of it is followed by the end of the thread.
+                thread::sleep(5 * LOOK);
+            }
+            for _ in 0..2 {
+                let Some(Ending::Itself { status, .. }) = kept.ending() else {
+                    panic!("{script}: it is not known");
+                };
+                assert_eq!(status.code(), Some(3));
+            }
+        }
+    }
+
+    /// Where a provider says nothing more.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Silent {
+        Request,
+        Body,
+        /// While it connects, which nothing interrupts.
+        Connecting,
+    }
+
+    struct SilentWay(Silent, Stop);
+
+    impl crate::connection::Line for Silent {
+        fn open(&self, stop: &Stop) -> Box<dyn crate::connection::Connection> {
+            Box::new(SilentWay(*self, stop.clone()))
+        }
+    }
+
+    impl crate::connection::Connection for SilentWay {
+        fn send(&self, _: &str, _: &crate::key::Key, _: Instant) -> Sent {
+            match self.0 {
+                Silent::Request => {
+                    self.1.wait(LATER);
+                    Sent::Broken
+                }
+                Silent::Body => Sent::Answered {
+                    status: 200,
+                    body: Box::new(SilentWay(self.0, self.1.clone())),
+                },
+                Silent::Connecting => {
+                    thread::sleep(Duration::from_secs(1));
+                    Sent::Not
+                }
+            }
+        }
+    }
+
+    impl Read for SilentWay {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.1.wait(LATER);
+            Err(ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    #[test]
+    fn a_helper_that_ends_ends_its_question_while_the_provider_is_silent() {
+        // It asks for the first request and for the first bytes of its answer.
+        const ASKS: &str = r"printf 'A\001\000\000\000\000\000\000\000\000' >&0
+            printf 'M\000\000\000\000\000\000\000\000' >&0";
+        for silent in [Silent::Request, Silent::Body, Silent::Connecting] {
+            let begin = Instant::now();
+            let (mut running, theirs) = {
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                let mut command = shell(&format!("{ASKS}; sleep 0.3; exit 3"));
+                command.stdin(OwnedFd::from(theirs.try_clone().unwrap()));
+                let kept = Kept::start(move || command.spawn(), begin + LATER).unwrap();
+                let (mut running, _) = running(kept);
+                running.line.stream = ours;
+                (running, theirs)
+            };
+            // Only the helper holds the other end now.
+            drop(theirs);
+
+            let (order, _, _) = talk::made_up(begin + LATER);
+            let (purse, news) = crate::lookup::Purse::new();
+            let service = thread::spawn(move || {
+                let mut settled = Vec::new();
+                for it in news {
+                    match it {
+                        News::Reserve(it) => it.word.send(Word::Granted).unwrap(),
+                        News::Settle(cost) => settled.push(cost),
+                        _ => {}
+                    }
+                }
+                settled
+            });
+            let helper = Helper::shipped();
+            let provider = crate::conversation::Provider::stand_in("no-key", silent, helper);
+            let (stop, its_stop) = (Stop::default(), Stop::default());
+            let way = provider.way("the talk", Path::new("/"), &purse, &its_stop, order.ends);
+            let way = way.ok().unwrap();
+            let mut log = Vec::new();
+            let mut heard = |line: &str| log.push(line.to_string());
+            let end = at_work(&mut running, &order, way, &stop, &its_stop, &mut heard);
+
+            assert!(end == Err(Reason::Error), "{silent:?}");
+            assert!(begin.elapsed() < LATER / 2, "{silent:?}");
+            assert_eq!(log[0], format!("{GONE}: exit status: 3"), "{silent:?}");
+            assert!(log[1].ends_with("no whole answer"), "{log:?}");
+            assert_eq!(log.len(), 2, "{log:?}");
+            drop(purse);
+            // Only what was never sent is given back.
+            let given_back = service.join().unwrap();
+            assert_eq!(given_back.len(), usize::from(silent == Silent::Connecting));
+        }
+    }
+
+    /// Its helper's end is known from one question after it on.
+    struct Ends {
+        played: Played,
+        ending: Ending,
+        asked_before: usize,
+    }
+
+    impl Desk for Ends {
+        fn reserve(&mut self, amount: Amount, until: Instant) -> Word {
+            self.played.reserve(amount, until)
+        }
+
+        fn settle(&mut self, cost: Amount) {
+            self.played.settle(cost);
+        }
+
+        fn send(&mut self, body: &str) -> Sent {
+            self.played.send(body)
+        }
+
+        fn log(&mut self, line: &str) {
+            self.played.log(line);
+        }
+
+        fn is_stopped(&self) -> bool {
+            false
+        }
+
+        fn ended(&mut self) -> Option<Ending> {
+            if self.asked_before == 0 {
+                return Some(self.ending);
+            }
+            self.asked_before -= 1;
+            None
+        }
+    }
+
+    /// All that it said lies ready, its reply too.
+    #[test]
+    fn a_reply_is_taken_only_if_its_helper_was_not_killed_for_its_memory_before() {
+        let status = ExitStatus::from_raw(0);
+        let itself = Ending::Itself { status, most: MOST };
+        // The end is asked for at the request, at the bytes and at the reply.
+        for (ending, asked_before, requests, settled, is_taken) in [
+            (TOO_MUCH, 0, 0, 0, false),
+            (TOO_MUCH, 1, 1, 0, false),
+            (TOO_MUCH, 2, 1, 1, false),
+            (UNSEEN, 2, 1, 1, false),
+            (TOO_MUCH, 3, 1, 1, true),
+            (itself, 2, 1, 1, true),
+        ] {
+            let ends = Instant::now() + LATER;
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let mut ours = Line {
+                stream: ours,
+                ends: Some(ends),
+            };
+            let mut theirs = Line {
+                stream: theirs,
+                ends: None,
+            };
+            let first = ask(Step::First, "");
+            let reply = (says::REPLY, REPLY.as_bytes());
+            for (kind, bytes) in [(says::ASK, &first[..]), MORE, SETTLE, reply] {
+                theirs.send(kind, bytes).unwrap();
+            }
+            let mut desk = Ends {
+                played: Played::ready(),
+                ending,
+                asked_before,
+            };
+            let (order, _, _) = talk::made_up(ends);
+            let end = attend(&mut ours, &order, &mut desk, false);
+            let case = format!("{ending:?} after {asked_before}");
+            assert_eq!(end.is_ok(), is_taken, "{case}");
+            assert_eq!(desk.played.bodies.len(), requests, "{case}");
+            assert_eq!(desk.played.settled.len(), settled, "{case}");
+            let is_named = desk.played.log.contains(&ending.line());
+            assert_eq!(is_named, !is_taken, "{case}");
         }
     }
 }

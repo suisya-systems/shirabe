@@ -46,7 +46,7 @@ pub mod helper {
     pub use crate::bounded::{
         Around, COMMAND, Line, Untried, converse, enter, next_job, says, tell_held, told,
     };
-    pub use crate::bounds::{Act, Hold, Unheld, end_of, keep_descriptors};
+    pub use crate::bounds::{Act, Hold, MOST_MEMORY, Unheld, end_of, keep_descriptors};
 }
 
 const FAILED: u8 = 1;
