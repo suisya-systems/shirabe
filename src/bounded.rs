@@ -457,7 +457,7 @@ struct Kept {
     how: Receiver<Ending>,
     /// What came over it.
     ending: Option<Ending>,
-    /// Raised once the helper has ended, after `how` was told.
+    /// Raised once the helper has ended or is killed, after `how` was told.
     has_ended: Stop,
 }
 
@@ -488,6 +488,8 @@ enum Fault {
     /// What cannot be seen is not held.
     Unseen,
 }
+
+const UNSEEN: Ending = Ending::Memory(Fault::Unseen);
 
 fn limit_of(most: u64) -> String {
     format!("memory than its limit of {} MiB", most >> 20)
@@ -529,7 +531,11 @@ impl Ending {
 
 trait Process {
     fn has_ended(&mut self) -> Option<ExitStatus>;
+    /// Kills it and waits until it is gone.
     fn end(&mut self);
+
+    /// Kills it and waits for nothing.
+    fn kill_only(&mut self) {}
 
     /// The most memory it may hold.
     fn most(&self) -> u64 {
@@ -557,6 +563,10 @@ impl Process for Watched {
         self.child.end();
     }
 
+    fn kill_only(&mut self) {
+        self.child.kill_only();
+    }
+
     fn most(&self) -> u64 {
         self.most
     }
@@ -572,14 +582,18 @@ impl Process for Child {
     }
 
     fn end(&mut self) {
-        let _ = self.kill();
+        self.kill_only();
         let _ = self.wait();
+    }
+
+    fn kill_only(&mut self) {
+        let _ = self.kill();
     }
 }
 
-fn fault(process: &mut impl Process) -> Option<Fault> {
-    let most = process.most();
-    match process.memory()? {
+/// What is wrong with what one look showed.
+fn fault_of(held: Option<io::Result<u64>>, most: u64) -> Option<Fault> {
+    match held? {
         Ok(held) if held <= most => None,
         Ok(_) => Some(Fault::TooMuch(most)),
         Err(_) => Some(Fault::Unseen),
@@ -592,7 +606,7 @@ fn ending(process: &mut impl Process) -> Option<Ending> {
         let most = process.most();
         return Some(Ending::Itself { status, most });
     }
-    fault(process).map(Ending::Memory)
+    fault_of(process.memory(), process.most()).map(Ending::Memory)
 }
 
 fn wait_for_its_end(process: &mut impl Process) -> Option<Ending> {
@@ -612,10 +626,15 @@ fn watch(process: &mut impl Process, asks: &Receiver<Asked>) -> Option<Ending> {
         match asks.recv_timeout(LOOK) {
             Ok(Asked::End) => return wait_for_its_end(process),
             Ok(Asked::Look(tell)) => {
-                // A living one holds something.
-                let is_nothing = matches!(process.memory(), Some(Ok(0)));
-                let unseen = is_nothing.then_some(Fault::Unseen);
-                let _ = tell.send(unseen.or_else(|| fault(process)));
+                let fault = match process.memory() {
+                    // A living one holds something.
+                    Some(Ok(0)) => Some(Fault::Unseen),
+                    held => fault_of(held, process.most()),
+                };
+                let _ = tell.send(fault);
+                if let Some(fault) = fault {
+                    return Some(Ending::Memory(fault));
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return None,
@@ -639,24 +658,24 @@ impl Kept {
         thread::Builder::new().spawn(move || match start() {
             Ok(mut process) => {
                 let _ = tell_started.send(Ok(()));
-                let mut ending = watch(&mut process, &asked);
-                if ending == Some(Ending::Memory(Fault::Unseen)) {
-                    process.end();
+                let ending = watch(&mut process, &asked);
+                // Told before the kill, so that nothing is taken from it after,
+                // and nobody waits until it is gone.
+                if let Some(ending) = ending {
+                    let _ = tell_how.send(ending);
+                    process.kill_only();
+                    raised.raise();
+                }
+                process.end();
+                if ending == Some(UNSEEN) {
                     // One that was ending already cannot be looked at either,
                     // and the kill does not change how it ended.
                     const SIGKILL: i32 = 9;
                     let status = process.has_ended();
                     if let Some(status) = status.filter(|it| it.signal() != Some(SIGKILL)) {
                         let most = process.most();
-                        ending = Some(Ending::Itself { status, most });
+                        let _ = tell_how.send(Ending::Itself { status, most });
                     }
-                }
-                if let Some(ending) = ending {
-                    let _ = tell_how.send(ending);
-                }
-                process.end();
-                if ending.is_some() {
-                    raised.raise();
                 }
             }
             Err(error) => {
@@ -680,9 +699,19 @@ impl Kept {
     /// How the helper ended, if that is known by now.
     fn ended(&mut self) -> Option<Ending> {
         if self.ending.is_none() {
-            self.ending = self.how.try_recv().ok();
+            let told = self.how.try_recv().ok();
+            self.keep(told);
         }
         self.ending
+    }
+
+    /// After a look that failed a second word may follow: that the helper was
+    /// ending by itself. Its reply is then as good as any.
+    fn keep(&mut self, told: Option<Ending>) {
+        self.ending = match told {
+            Some(UNSEEN) => Some(self.how.recv_timeout(TO_END).unwrap_or(UNSEEN)),
+            told => told,
+        };
     }
 
     /// The same for a helper whose line has ended. One that lives on is killed,
@@ -693,7 +722,8 @@ impl Kept {
             let _ = asks.send(Asked::End);
         }
         if self.ending.is_none() {
-            self.ending = self.how.recv_timeout(2 * TO_END).ok();
+            let told = self.how.recv_timeout(2 * TO_END).ok();
+            self.keep(told);
         }
         self.ending
     }
@@ -1174,6 +1204,12 @@ impl<D: Desk> Attending<'_, D> {
                 return self.unsent(step, &met.collect::<Vec<_>>());
             }
             Word::Over => return Err(Reason::Error),
+        }
+        // The word may have taken a while, and nothing is bought for a helper
+        // that is gone.
+        if let Some(ending) = self.desk.ended() {
+            self.desk.settle(Amount::ZERO);
+            return Err(self.gone(Some(ending)));
         }
         self.last_step = Some((step, true));
         self.is_settled = false;
@@ -2082,7 +2118,6 @@ data: {{"type":"message_stop"}}
 
     const MOST: u64 = 1000;
     const TOO_MUCH: Ending = Ending::Memory(Fault::TooMuch(MOST));
-    const UNSEEN: Ending = Ending::Memory(Fault::Unseen);
 
     /// A process with a made-up size, which it has from one look on.
     struct Holds {
@@ -2216,6 +2251,99 @@ data: {{"type":"message_stop"}}
             let (mut running, _theirs) = running(kept);
             let is_taken = running.is_seen().is_ok();
             assert_eq!(is_taken, is_within || cfg!(target_os = "linux"));
+        }
+    }
+
+    /// A process that is long in going.
+    struct GoesSlowly {
+        holds: Holds,
+        takes: Duration,
+        begins: Sender<()>,
+    }
+
+    impl Process for GoesSlowly {
+        fn has_ended(&mut self) -> Option<ExitStatus> {
+            self.holds.has_ended()
+        }
+
+        fn end(&mut self) {
+            let _ = self.begins.send(());
+            thread::sleep(self.takes);
+            self.holds.end();
+        }
+
+        fn most(&self) -> u64 {
+            MOST
+        }
+
+        fn memory(&mut self) -> Option<io::Result<u64>> {
+            self.holds.memory()
+        }
+    }
+
+    #[test]
+    fn a_helper_that_is_long_in_going_holds_up_neither_its_question_nor_how_it_ended() {
+        let status = ExitStatus::from_raw(3 << 8);
+        let itself = Ending::Itself { status, most: MOST };
+        let soon = Duration::from_millis(300);
+        for (held, takes, ending) in [
+            (Some(MOST + 1), LATER, TOO_MUCH),
+            (None, LATER, UNSEEN),
+            (None, soon, itself),
+        ] {
+            let begin = Instant::now();
+            let (begins, has_begun) = mpsc::channel();
+            let process = GoesSlowly {
+                holds: Holds {
+                    status: Some(status),
+                    ..Holds::now(held)
+                },
+                takes,
+                begins,
+            };
+            let mut kept = Kept::start(move || Ok(process), begin + LATER).unwrap();
+            has_begun.recv().unwrap();
+            // By now it is settled that it ends, and how is found out.
+            assert_eq!(kept.ended(), Some(ending));
+            assert!(kept.has_ended.wait(LATER / 6), "{ending:?}");
+            drop(kept);
+            assert!(begin.elapsed() < LATER / 2, "{ending:?}");
+        }
+    }
+
+    /// What its looks show, the last one first, and then no more than it may.
+    struct Changes(Vec<Option<u64>>);
+
+    impl Process for Changes {
+        fn has_ended(&mut self) -> Option<ExitStatus> {
+            None
+        }
+
+        fn end(&mut self) {}
+
+        fn most(&self) -> u64 {
+            MOST
+        }
+
+        fn memory(&mut self) -> Option<io::Result<u64>> {
+            let held = self.0.pop().unwrap_or(Some(1));
+            Some(held.ok_or_else(|| io::Error::other("not seen")))
+        }
+    }
+
+    #[test]
+    fn what_one_look_shows_is_not_taken_back_by_the_next() {
+        for (held, fault) in [
+            (None, Fault::Unseen),
+            (Some(0), Fault::Unseen),
+            (Some(MOST + 1), Fault::TooMuch(MOST)),
+        ] {
+            let (ask, asked) = mpsc::channel();
+            let (tell, told) = mpsc::channel();
+            ask.send(Asked::Look(tell)).unwrap();
+            drop(ask);
+            watch(&mut Changes(vec![held]), &asked);
+            assert_eq!(told.recv().unwrap(), Some(fault), "{held:?}");
         }
     }
 
@@ -2383,14 +2511,17 @@ data: {{"type":"message_stop"}}
     fn a_reply_is_taken_only_if_its_helper_was_not_killed_for_its_memory_before() {
         let status = ExitStatus::from_raw(0);
         let itself = Ending::Itself { status, most: MOST };
-        // The end is asked for at the request, at the bytes and at the reply.
+        // The end is asked for at the request, once its money is reserved, at
+        // the bytes and at the reply.
         for (ending, asked_before, requests, settled, is_taken) in [
             (TOO_MUCH, 0, 0, 0, false),
-            (TOO_MUCH, 1, 1, 0, false),
-            (TOO_MUCH, 2, 1, 1, false),
-            (UNSEEN, 2, 1, 1, false),
-            (TOO_MUCH, 3, 1, 1, true),
-            (itself, 2, 1, 1, true),
+            (TOO_MUCH, 1, 0, 1, false),
+            (itself, 1, 0, 1, false),
+            (TOO_MUCH, 2, 1, 0, false),
+            (TOO_MUCH, 3, 1, 1, false),
+            (UNSEEN, 3, 1, 1, false),
+            (TOO_MUCH, 4, 1, 1, true),
+            (itself, 3, 1, 1, true),
         ] {
             let ends = Instant::now() + LATER;
             let (ours, theirs) = UnixStream::pair().unwrap();
