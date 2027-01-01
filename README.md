@@ -157,7 +157,7 @@ What this does not hold:
 - The answer can be wrong, or can try to talk you into something. The limits hold the program, not the words. A helper that was taken over could write a false answer and name a real source for it.
 - Look-ups have no such helper. The service reads their answers with all of your rights.
 - The helper reads what an answer cost. One that was taken over could report too little, and so send more requests within the question's time than your amounts allow. The outer bound is the workspace's spend limit.
-- Nothing limits the helper's memory. One that was taken over could use up that of the machine until its question ends, and so disturb the service and your other programs.
+- shirabe sets no limit to the helper's memory. One that was taken over could use up that of the machine for as long as it runs, and so disturb the service and your other programs.
 - On macOS the helper can still learn a few facts about the machine: the names in the root folder, the disks, who is logged in, the machine's own number and serial number, and the settings it starts with.
 - A fault in the limits of Linux or macOS themselves. Apple calls `sandbox-exec`, which sets them on macOS, deprecated: a later macOS may drop it. Then the talk goes off and says so.
 

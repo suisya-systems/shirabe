@@ -55,7 +55,13 @@ const MALFORMED: u8 = 2;
 const MEND_FIRST: u8 = 78;
 
 /// The whole program, but for what asks the provider.
-pub fn main(asks: impl LookUp + Talk, pace: impl FnOnce() -> Pace) -> ExitCode {
+///
+/// # Safety
+///
+/// It must be called once, from the `main` of a program, while nothing of the
+/// process owns a descriptor or uses stdin, `asks` and `pace` included: as the
+/// talk's helper the program closes them all.
+pub unsafe fn main(asks: impl LookUp + Talk, pace: impl FnOnce() -> Pace) -> ExitCode {
     // Before anything is read: a dump of the memory would keep a text of a job
     // outside the folder, where `forget` cannot reach it.
     if let Err(error) = forbid_dumps() {
@@ -65,7 +71,9 @@ pub fn main(asks: impl LookUp + Talk, pace: impl FnOnce() -> Pace) -> ExitCode {
     let mut words = env::args_os().skip(1);
     if words.next().is_some_and(|word| word == bounded::COMMAND) {
         let parent = words.next().and_then(|word| word.to_str()?.parse().ok());
-        return bounded::help(parent);
+        // SAFETY: nobody owns a descriptor, as the caller says, and none was
+        // opened since.
+        return unsafe { bounded::help(parent) };
     }
     let stopped = match args::parse(env::args_os().skip(1)) {
         Ok(Command::Serve) => return serve(asks, pace()),

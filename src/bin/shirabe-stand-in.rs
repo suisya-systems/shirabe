@@ -509,5 +509,6 @@ fn main() -> ExitCode {
         home: PathBuf::from(env::var_os("HOME").unwrap_or_default()),
     };
     let pace = steered.pace();
-    shirabe::main(steered, move || pace)
+    // SAFETY: the files of the pace are closed again, and `steered` holds a path.
+    unsafe { shirabe::main(steered, move || pace) }
 }

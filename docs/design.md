@@ -288,7 +288,7 @@ Most sizes: an answer of the provider 64 MiB, all paused answers of a question t
 **Known limits.**
 
 - What the newest answer said and used is the helper's word. One that was taken over can write a false reply, or report too little and so send more requests than the amounts allow.
-- The helper's memory has no limit, on either system. One that was taken over can use up the machine's until its question ends, and the system may then end other programs, the service among them.
+- shirabe sets no limit to the helper's memory, on either system. One that was taken over can use up the machine's for as long as it runs, and the system may then end other programs, the service among them. It is killed with its question, but for the case of the next point.
 - On macOS a helper that was taken over could sleep on after the service was killed by force, without a line to anything and with at most 60 s of processor time. The helper as it is written ends when its line does.
 - Look-ups have no helper.
 

@@ -927,10 +927,14 @@ fn known_end(why: String) -> &'static str {
 // ---- The helper.
 
 /// The whole life of the shipped helper.
-pub(crate) fn help(parent: Option<i32>) -> ExitCode {
+///
+/// # Safety
+///
+/// As for `enter`.
+pub(crate) unsafe fn help(parent: Option<i32>) -> ExitCode {
     let end = parent
         .ok_or_else(|| io::Error::other("no parent is named"))
-        // SAFETY: this process has only read its arguments until now.
+        // SAFETY: as the caller says.
         .and_then(|parent| unsafe { enter(parent, Hold::All) })
         .and_then(|mut line| {
             let job = next_job(&mut line)?;
